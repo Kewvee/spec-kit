@@ -34,6 +34,8 @@ STATE_GITIGNORE = (
     "# Autopilot run state is local to this checkout.\n*\n"
     "!.gitignore\n!epics.json\n!epics.md\n!dag.md\n!report.md\n"
 )
+# Written by an earlier version: these lines let the team journal into git.
+_JOURNAL_UNIGNORE = ("# The team journal is the team's memory: it is committed.", "!threads/", "!threads/*.jsonl")
 
 
 def ensure_state_dir(project_root: Path) -> Path:
@@ -43,6 +45,11 @@ def ensure_state_dir(project_root: Path) -> Path:
     ignore = path / ".gitignore"
     if not ignore.exists():
         ignore.write_text(STATE_GITIGNORE, encoding="utf-8")
+    elif "!threads/" in (current := ignore.read_text(encoding="utf-8")):
+        # The team journal stays on this machine: it holds the owner's notes and
+        # product answers, which must not reach a pushed (possibly public) branch.
+        kept = [line for line in current.splitlines() if line.strip() not in _JOURNAL_UNIGNORE]
+        ignore.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return path
 
 
@@ -103,6 +110,16 @@ def _kill_tree(process: subprocess.Popen[str]) -> None:
         pass
 
 
+# Environment variables no child process gets: the chat bot tokens. Agents,
+# checks and test runners never need them, and third-party code that runs in
+# them (test suites, install scripts) can harvest the environment.
+_HIDDEN_ENV: set[str] = set()
+
+
+def hide_env(*names: str) -> None:
+    _HIDDEN_ENV.update(name for name in names if name)
+
+
 def run(
     args: list[str] | str,
     cwd: Path,
@@ -117,7 +134,8 @@ def run(
     On timeout the whole process tree is terminated and reaped, so agent CLIs or
     checks started by the command cannot keep editing files afterwards.
     """
-    merged_env = {**os.environ, **env} if env is not None else None
+    base = {k: v for k, v in os.environ.items() if k not in _HIDDEN_ENV} if _HIDDEN_ENV else None
+    merged_env = {**(os.environ if base is None else base), **env} if env is not None else base
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
