@@ -2,6 +2,32 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.4] - 2026-11-30
+
+> **Experimental.** Personal fork release. OpenBao and the chat connectors are tested against fake HTTP only, not against a live OpenBao, Slack workspace or Discord server.
+
+### Added
+
+- **The chat bot token can come from OpenBao** (KV v2), read by the bridge with its own AppRole. Set `chat.<app>.openbao_path` and `chat.openbao.address` (references only).
+  - **Login:** read only from `~/.config/specify/autopilot/openbao-approle.json` (mode 600, not a link, owned by you). Never from the environment, so it can't clash with a project's own `BAO_*` variables, and a detached bridge doesn't depend on the shell that started it.
+  - **Each fetch:** log in, read, then revoke the login token. The bot token stays only in the bridge's memory.
+  - **Source order:** when an `openbao_path` is set, OpenBao is the only token source, and a failure is a clear error with no fallback. Otherwise the order is still `token_env`, then the token file.
+  - **Rotation:** when the chat app rejects the token, the bridge reads OpenBao again, once per bridge process.
+  - **Transport:** plain http only to 127.0.0.1; redirects are refused; an optional `ca_cert` for a private CA.
+  - **No leaks:** no secret appears in errors, health, logs or process arguments. A failed revoke is reported as `token_warning`.
+- `chat check`, `chat status` and the health file report `token_source` (where the token comes from, never its value).
+- Docs: OpenBao setup, with a read-only policy, a dedicated AppRole, the token stored through stdin, and rotation. `/speckit.autopilot.chat` asks where the token should live.
+
+### Changed
+
+- The Slack app manifest is for a private channel: `channels:history` is dropped, and its comments say when to add it.
+- Secret files (token files, the Discord webhook, the AppRole login) are opened without following links and refused when other users can read them or they belong to someone else. Errors never echo their content.
+- The config rejects OpenBao/Vault tokens, secret-ID-shaped values and unknown keys under `chat.openbao`. Long paths and addresses are allowed.
+
+### Fixed
+
+- `specify workflow add autopilot-epic` (and `autopilot`) failed with "not found in catalog". A workflow bundled with Spec Kit that no catalog lists now installs from the bundled copy.
+
 ## [1.4.5-autopilot.3] - 2026-11-27
 
 > **Experimental.** Personal fork release. The chat connectors are tested against fake HTTP only. They have not yet run against a live Slack workspace or Discord server.

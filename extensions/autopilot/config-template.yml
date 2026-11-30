@@ -83,12 +83,16 @@ chat:
   poll_seconds: 20
   max_posts_per_minute: 20
   slack:
-    # The channel's ID (C0123ABCD). A public channel keeps Slack's export possible.
+    # The channel's ID (C0123ABCD). A private channel keeps the team's talk private.
     channel_id: ""
     # Your Slack member ID (U0123ABCD): only your messages count.
     owner_id: ""
     # Environment variable holding the bot token (or ~/.config/specify/autopilot/slack-token).
     token_env: SLACK_BOT_TOKEN
+    # Read the token from OpenBao instead: the KV v2 path under chat.openbao.mount
+    # (e.g. spec-kit/autopilot/slack). When set, OpenBao is the only source.
+    openbao_path: ""
+    openbao_field: token
   discord:
     # The project's forum channel ID.
     forum_channel_id: ""
@@ -96,3 +100,15 @@ chat:
     owner_id: ""
     # Environment variable holding the bot token (or ~/.config/specify/autopilot/discord-token).
     token_env: DISCORD_BOT_TOKEN
+    openbao_path: ""
+    openbao_field: token
+  openbao:
+    # Only references here. The AppRole login (role_id, secret_id) lives in
+    # ~/.config/specify/autopilot/openbao-approle.json (mode 600), never in config.
+    # https://, or http:// to 127.0.0.1 only.
+    address: ""
+    mount: secret
+    approle_mount: approle
+    namespace: ""
+    # A CA bundle for a private CA (empty: the system's CAs).
+    ca_cert: ""

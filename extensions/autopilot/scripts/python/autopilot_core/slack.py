@@ -2,8 +2,8 @@
 
 Web API over HTTPS with the standard library. Scopes (see
 ``slack-app-manifest.yml``): ``chat:write``, ``chat:write.customize`` (post as
-lead / dev-E1 / reviewer), ``channels:history`` (or ``groups:history`` for a
-private channel) and ``reactions:write``.
+lead / dev-E1 / reviewer), ``groups:history`` for a private channel
+(``channels:history`` for a public one) and ``reactions:write``.
 
 * A thread is a top-level header message (title + live status, edited in
   place) with the conversation as its replies.

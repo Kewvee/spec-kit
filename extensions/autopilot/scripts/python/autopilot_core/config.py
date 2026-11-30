@@ -94,8 +94,14 @@ DEFAULTS: dict[str, Any] = {
         "provider": "none",
         "poll_seconds": 20,
         "max_posts_per_minute": 20,
-        "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN"},
-        "discord": {"forum_channel_id": "", "owner_id": "", "token_env": "DISCORD_BOT_TOKEN"},
+        "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN",
+                  "openbao_path": "", "openbao_field": "token"},
+        "discord": {"forum_channel_id": "", "owner_id": "", "token_env": "DISCORD_BOT_TOKEN",
+                    "openbao_path": "", "openbao_field": "token"},
+        # Optional: read the bot token from OpenBao (KV v2) when a provider's
+        # openbao_path is set. Only references here; the AppRole login lives in
+        # ~/.config/specify/autopilot/openbao-approle.json (mode 600).
+        "openbao": {"address": "", "mount": "secret", "approle_mount": "approle", "namespace": "", "ca_cert": ""},
     },
 }
 
@@ -258,8 +264,8 @@ def _validate(config: dict[str, Any], path: Path) -> None:
         value = chat.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ConfigError(f"{path}: chat.{key} must be a positive integer")
-    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env")),
-                           ("discord", ("forum_channel_id", "owner_id", "token_env"))):
+    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field")),
+                           ("discord", ("forum_channel_id", "owner_id", "token_env", "openbao_path", "openbao_field"))):
         section = chat.get(provider)
         if isinstance(section, dict):
             for k in keys:
@@ -268,12 +274,38 @@ def _validate(config: dict[str, Any], path: Path) -> None:
                     section[k] = str(value)  # an unquoted Discord ID is still an ID
         if not isinstance(section, dict) or not all(isinstance(section.get(k, ""), str) for k in keys):
             raise ConfigError(f"{path}: chat.{provider} must map {', '.join(keys)} to strings")
-        if any(str(v).startswith(("xoxb-", "xoxp-")) or len(str(v)) > 60 for v in section.values()):
+        ids = [section.get(k, "") for k in keys[:2]]
+        if any(_looks_secret(v) for v in section.values()) or any(len(str(v)) > 60 for v in ids):
             raise ConfigError(f"{path}: chat.{provider} looks like it holds a token; tokens never go in config "
-                              f"(use the {section.get('token_env') or 'token_env'} variable or the token file)")
+                              f"(use OpenBao, the {section.get('token_env') or 'token_env'} variable or the token file)")
+    bao = chat.get("openbao")
+    allowed = set(DEFAULTS["chat"]["openbao"])
+    if not isinstance(bao, dict):
+        raise ConfigError(f"{path}: chat.openbao must be a mapping")
+    unknown = sorted(set(bao) - allowed)
+    if unknown:
+        raise ConfigError(f"{path}: chat.openbao.{unknown[0]} is not a setting (allowed: {', '.join(sorted(allowed))}); "
+                          "the AppRole login never goes in config: it lives in "
+                          "~/.config/specify/autopilot/openbao-approle.json")
+    if not all(isinstance(v, str) for v in bao.values()):
+        raise ConfigError(f"{path}: chat.openbao values must be strings")
+    if any(_looks_secret(v) for v in bao.values()):
+        raise ConfigError(f"{path}: chat.openbao looks like it holds a token or secret ID; only references go here")
     sync = config["run"]["sync_paths"]
     if not isinstance(sync, list) or not all(isinstance(p, str) and p.strip() for p in sync):
         raise ConfigError(f"{path}: run.sync_paths must be a list of non-empty strings")
+
+
+# Token shapes that must never be in a config file: Slack, Discord bot, OpenBao/Vault tokens, UUIDs (secret IDs).
+_SECRET_SHAPES = re.compile(
+    r"^(?:xox[a-z]-|hv[sbr]\.|[sb]\.[A-Za-z0-9]{20,}$)"
+    r"|^[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}$"
+    r"|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _looks_secret(value: Any) -> bool:
+    return isinstance(value, str) and _SECRET_SHAPES.search(value.strip()) is not None
 
 
 def configured_checks(config: dict[str, Any]) -> list[dict[str, str]]:

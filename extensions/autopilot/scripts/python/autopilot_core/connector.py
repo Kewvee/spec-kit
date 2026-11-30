@@ -4,10 +4,11 @@ A connector knows one chat app's API (``slack.py``, ``discord.py``) and
 nothing about the autopilot. The bridge talks to exactly one of them. Each is
 standard library only, with HTTP injected so tests never touch the network.
 
-Secrets: a connector gets its bot token from the bridge, which reads it from
-the environment variable named by ``chat.<provider>.token_env`` or from
-``~/.config/specify/autopilot/<provider>-token``. Tokens never appear in the
-config files, the journal or any output.
+Secrets: a connector gets its bot token from the bridge. With
+``chat.<provider>.openbao_path`` set, the token is read from OpenBao and nowhere
+else (``openbao.py``). Otherwise it comes from the environment variable named by
+``chat.<provider>.token_env``, then from ``~/.config/specify/autopilot/<provider>-token``.
+Tokens never appear in the config files, the journal or any output.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import http.client
 import json
 import os
 import re
+import ssl
+import stat
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -125,9 +128,29 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def urllib_http(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, dict[str, str], bytes]:
+    return _open(_OPENER, method, url, headers, body)
+
+
+def make_http(ca_cert: str | None = None) -> Http:
+    """HTTP that never follows redirects; verified against ``ca_cert`` (a CA bundle) when given."""
+    if not ca_cert:
+        return urllib_http
+    path = Path(ca_cert).expanduser()
+    if not path.is_file():
+        raise ConnectorError(f"chat.openbao.ca_cert: {path} is not a file", fatal=True)
+    try:
+        context = ssl.create_default_context(cafile=str(path))
+    except (ssl.SSLError, OSError) as exc:
+        raise ConnectorError(f"chat.openbao.ca_cert: cannot load {path} ({type(exc).__name__})", fatal=True) from None
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=context))
+    return lambda method, url, headers, body: _open(opener, method, url, headers, body)
+
+
+def _open(opener: urllib.request.OpenerDirector, method: str, url: str, headers: dict[str, str],
+          body: bytes | None) -> tuple[int, dict[str, str], bytes]:
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with _OPENER.open(request, timeout=30) as response:  # noqa: S310 - fixed https API hosts
+        with opener.open(request, timeout=30) as response:  # noqa: S310 - fixed https API hosts
             return response.status, dict(response.headers.items()), response.read()
     except urllib.error.HTTPError as exc:
         if 300 <= exc.code < 400:
@@ -138,6 +161,60 @@ def urllib_http(method: str, url: str, headers: dict[str, str], body: bytes | No
         raise ConnectorError(f"network error: {type(exc).__name__}: {exc}", retryable=True) from None
 
 
+def read_private_file(name: str, *, what: str, missing_ok: bool = False) -> str | None:
+    """A secret file in ``SECRETS_DIR``: a regular file (never a symlink), owned by
+    this user and readable by nobody else. Its content never appears in an error."""
+    path = (SECRETS_DIR / name).expanduser()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise ConnectorError(f"no {what}: create {path} (mode 600)", fatal=True) from None
+    except OSError as exc:
+        raise ConnectorError(f"cannot open {path} ({type(exc).__name__}); it must be a plain file, not a link",
+                             fatal=True) from None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ConnectorError(f"{path} is not a regular file", fatal=True)
+        if os.name != "nt":
+            if info.st_mode & 0o077:
+                raise ConnectorError(f"{path} can be read by other users of this machine: run `chmod 600 {path}` "
+                                     "(and revoke the secret if they may have read it)", fatal=True)
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                raise ConnectorError(f"{path} belongs to another user", fatal=True)
+        raw = handle.read(64 * 1024)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConnectorError(f"{path} is not UTF-8 text", fatal=True) from None
+
+
+def uses_openbao(provider: str, chat_config: dict[str, Any]) -> bool:
+    return bool(str(chat_config.get(provider, {}).get("openbao_path") or "").strip())
+
+
+def token_source(provider: str, chat_config: dict[str, Any]) -> str:
+    """Where the bot token comes from, without any value."""
+    if uses_openbao(provider, chat_config):
+        from .openbao import describe
+
+        return describe(chat_config, provider)
+    env_name = str(chat_config.get(provider, {}).get("token_env") or "").strip()
+    return f"${env_name} or {(SECRETS_DIR / f'{provider}-token').expanduser()}"
+
+
+def resolve_token(provider: str, chat_config: dict[str, Any], bao_http: Http | None = None) -> tuple[str, str]:
+    """(bot token, warning). With ``openbao_path`` set, OpenBao is the only source and
+    a failure is an error; otherwise the environment variable, then the token file."""
+    if uses_openbao(provider, chat_config):
+        from .openbao import fetch_token
+
+        return fetch_token(chat_config, provider, bao_http)
+    return read_token(provider, chat_config), ""
+
+
 def read_token(provider: str, chat_config: dict[str, Any]) -> str:
     """The bot token: the configured environment variable, else the private token file."""
     env_name = str(chat_config.get(provider, {}).get("token_env") or "").strip()
@@ -146,13 +223,9 @@ def read_token(provider: str, chat_config: dict[str, Any]) -> str:
     if env_name and os.environ.get(env_name, "").strip():
         return os.environ[env_name].strip()
     path = (SECRETS_DIR / f"{provider}-token").expanduser()
-    if path.is_file():
-        if os.name != "nt" and path.stat().st_mode & 0o077:
-            raise ConnectorError(f"{path} can be read by other users of this machine: run `chmod 600 {path}` "
-                                 "(and revoke the token if they may have read it)", fatal=True)
-        token = path.read_text(encoding="utf-8").strip()
-        if token:
-            return token
+    token = (read_private_file(f"{provider}-token", what=f"{provider} bot token", missing_ok=True) or "").strip()
+    if token:
+        return token
     raise ConnectorError(
         f"no {provider} bot token: set ${env_name or 'the token_env variable'} or write it to {path} (mode 600)",
         fatal=True,
@@ -168,7 +241,11 @@ def secret_file(name: str) -> Path:
 def write_secret(name: str, data: dict[str, Any]) -> None:
     path = secret_file(name)
     # Never follow a planted symlink; tighten a file that already existed with a looser mode.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        raise ConnectorError(f"cannot write {path} ({type(exc).__name__}); it must be a plain file, not a link",
+                             fatal=True) from None
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -180,20 +257,30 @@ def forget_secret(name: str) -> None:
 
 
 def read_secret(name: str) -> dict[str, Any] | None:
-    path = secret_file(name)
+    """A stored secret, or None when missing or unsafe (a link, readable by others): then it is replaced."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = read_private_file(name, what=name, missing_ok=True)
+        data = json.loads(raw) if raw else None
+    except (ConnectorError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def make_connector(config: dict[str, Any], http: Http | None = None, token: str | None = None) -> Connector:
+def make_connector(config: dict[str, Any], http: Http | None = None, token: str | None = None,
+                   bao_http: Http | None = None) -> Connector:
     chat = config["chat"]
     provider = chat["provider"]
     if provider not in PROVIDERS:
         raise ConnectorError(f"chat.provider is {provider!r}; set slack or discord", fatal=True)
-    token = token or read_token(provider, chat)
+    warning = ""
+    if not token:
+        token, warning = resolve_token(provider, chat, bao_http)
+    connector = _build(provider, chat, token, http)
+    connector.token_warning = warning  # type: ignore[attr-defined]
+    return connector
+
+
+def _build(provider: str, chat: dict[str, Any], token: str, http: Http | None) -> Connector:
     if provider == "slack":
         from .slack import SlackConnector
 

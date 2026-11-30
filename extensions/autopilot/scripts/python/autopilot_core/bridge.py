@@ -32,7 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from . import chat, driver
-from .connector import TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name, make_connector  # noqa: F401
+from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name,  # noqa: F401
+                        make_connector, token_source, uses_openbao)
 from .util import LockHeld, ensure_state_dir, now_iso, read_json_lenient, write_json
 
 CLI = Path(__file__).resolve().parents[1] / "autopilot.py"
@@ -410,6 +411,8 @@ class Bridge:
             "backoff_until": datetime.fromtimestamp(self.backoff_until, timezone.utc).isoformat()
             if self.backoff_until > self.clock() else None,
             "owner_configured": bool(self.owner_id),
+            "token_source": token_source(self.provider, self.config["chat"]),
+            "token_warning": getattr(self.connector, "token_warning", "") or None,
             "checked_at": now_iso(),
         })
 
@@ -592,11 +595,25 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
         bridge = Bridge(root, config, connector)
         stop_path(root).unlink(missing_ok=True)
         result: dict[str, Any] = {}
+        refetched = False
         while True:
             try:
                 result = bridge.tick()
             except ConnectorError as exc:
-                return 1, {"ok": False, "error": str(exc)}
+                provider = config["chat"]["provider"]
+                if not (exc.fatal and uses_openbao(provider, config["chat"])) or refetched:
+                    return 1, {"ok": False, "error": str(exc)}
+                # The token may have been rotated in OpenBao: read it again, once per bridge
+                # process (no loop). A second failure stops the bridge; the next plan-check,
+                # approve or drive starts a fresh one.
+                refetched = True
+                try:
+                    bridge.connector = make_connector(config)
+                except ConnectorError as again:
+                    bridge.last_error = str(again)
+                    bridge.write_health()
+                    return 1, {"ok": False, "error": str(again)}
+                continue
             if once or stop_path(root).exists():
                 break
             stage = driver.run_status(root)["stage"]
@@ -675,6 +692,9 @@ def check(root: Path, config: dict[str, Any], connector: Connector | None = None
     except ConnectorError as exc:
         return 1, {"ok": False, "provider": provider, "problems": problems + [str(exc)]}
     problems += report.pop("problems", [])
+    report["token_source"] = token_source(provider, config["chat"])
+    if getattr(connector, "token_warning", ""):
+        report["token_warning"] = connector.token_warning  # type: ignore[attr-defined]
     if hello and not problems:
         try:
             ref = connector.open_thread("Autopilot connected", "", ["run"], Out(

@@ -3204,3 +3204,37 @@ class TestOverlayCli:
             project_dir / ".specify" / "workflows" / "wf" / "overlays" / "ov1.yml"
         )
         assert not installed_overlay.exists()
+
+
+class TestWorkflowAddBundledFallback:
+    """A workflow bundled with Spec Kit that no catalog lists (the fork's
+    autopilot workflows) installs from the bundled copy instead of failing
+    with "not found in catalog"."""
+
+    def test_unlisted_bundled_workflow_installs_from_the_bundle(self, temp_dir, monkeypatch):
+        from specify_cli.workflows import command_add
+
+        (temp_dir / ".specify" / "workflows").mkdir(parents=True)
+        monkeypatch.setattr(command_add, "_catalog_lists", lambda root, wid: False)
+        monkeypatch.chdir(temp_dir)
+        result = CliRunner().invoke(app, ["workflow", "add", "autopilot-epic"])
+
+        assert result.exit_code == 0, result.output
+        assert "bundled with Spec Kit" in " ".join(result.output.split())
+        installed = temp_dir / ".specify" / "workflows" / "autopilot-epic" / "workflow.yml"
+        assert yaml.safe_load(installed.read_text(encoding="utf-8"))["workflow"]["id"] == "autopilot-epic"
+
+    def test_a_listed_workflow_still_installs_from_the_catalog(self, temp_dir, monkeypatch):
+        from specify_cli.workflows import _commands, command_add
+
+        (temp_dir / ".specify" / "workflows").mkdir(parents=True)
+        calls = []
+        monkeypatch.setattr(command_add, "_catalog_lists", lambda root, wid: True)
+        monkeypatch.setattr(_commands, "_install_workflow_from_catalog",
+                            lambda root, wf_dir, wid, **kw: calls.append(wid))
+        monkeypatch.chdir(temp_dir)
+        result = CliRunner().invoke(app, ["workflow", "add", "autopilot-epic"])
+
+        assert result.exit_code == 0, result.output
+        assert calls == ["autopilot-epic"]
+        assert not (temp_dir / ".specify" / "workflows" / "autopilot-epic").exists()

@@ -227,5 +227,8 @@ def health(root: Path, config: dict[str, Any]) -> dict[str, Any]:
         return {"provider": "none"}
     owner = bridge_lock(root).owner()
     data = read_json_lenient(chat_dir(root) / "health.json", {}) or {}
+    from .connector import token_source
+
     return {"provider": provider, "bridge_running": owner is not None,
-            "bridge_pid": owner.get("pid") if owner else None, **(data if isinstance(data, dict) else {})}
+            "bridge_pid": owner.get("pid") if owner else None, **(data if isinstance(data, dict) else {}),
+            "token_source": token_source(provider, config["chat"])}
