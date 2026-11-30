@@ -274,8 +274,8 @@ def _validate(config: dict[str, Any], path: Path) -> None:
                     section[k] = str(value)  # an unquoted Discord ID is still an ID
         if not isinstance(section, dict) or not all(isinstance(section.get(k, ""), str) for k in keys):
             raise ConfigError(f"{path}: chat.{provider} must map {', '.join(keys)} to strings")
-        ids = [section.get(k, "") for k in keys[:2]]
-        if any(_looks_secret(v) for v in section.values()) or any(len(str(v)) > 60 for v in ids):
+        short = [section.get(k, "") for k in (*keys[:2], "token_env", "openbao_field")]
+        if any(_looks_secret(v) for v in section.values()) or any(len(str(v)) > 60 for v in short):
             raise ConfigError(f"{path}: chat.{provider} looks like it holds a token; tokens never go in config "
                               f"(use OpenBao, the {section.get('token_env') or 'token_env'} variable or the token file)")
     bao = chat.get("openbao")
@@ -305,7 +305,15 @@ _SECRET_SHAPES = re.compile(
 
 
 def _looks_secret(value: Any) -> bool:
-    return isinstance(value, str) and _SECRET_SHAPES.search(value.strip()) is not None
+    """A token shape, or a long run of key-like characters inside a path or URL."""
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if _SECRET_SHAPES.search(value):
+        return True
+    # 40+: longer than path hashes such as a Nix store entry (32), like API keys and secrets.
+    return any(len(part) >= 40 and re.fullmatch(r"[A-Za-z0-9+=]+", part)
+               for part in re.split(r"[/:.@_\-]", value))
 
 
 def configured_checks(config: dict[str, Any]) -> list[dict[str, str]]:

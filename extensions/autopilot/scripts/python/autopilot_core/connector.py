@@ -13,6 +13,7 @@ Tokens never appear in the config files, the journal or any output.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -71,14 +72,17 @@ class ConnectorError(RuntimeError):
     ``retryable``: try again later (rate limit, outage), after ``retry_after``
     seconds when known. ``fatal``: credentials or permissions are wrong; stop
     delivering and report it instead of retrying in a loop.
+    ``auth``: the token itself was rejected (fatal too); a token from OpenBao
+    is read again once.
     """
 
     def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None,
-                 fatal: bool = False) -> None:
+                 fatal: bool = False, auth: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
-        self.fatal = fatal
+        self.fatal = fatal or auth
+        self.auth = auth  # the chat app rejected the token itself (revoked, expired, rotated)
 
 
 class Connector(Protocol):
@@ -166,14 +170,17 @@ def read_private_file(name: str, *, what: str, missing_ok: bool = False) -> str 
     this user and readable by nobody else. Its content never appears in an error."""
     path = (SECRETS_DIR / name).expanduser()
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        # O_NONBLOCK: a FIFO planted here must not hang the bridge before the S_ISREG check.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         if missing_ok:
             return None
         raise ConnectorError(f"no {what}: create {path} (mode 600)", fatal=True) from None
     except OSError as exc:
-        raise ConnectorError(f"cannot open {path} ({type(exc).__name__}); it must be a plain file, not a link",
-                             fatal=True) from None
+        if exc.errno == errno.ELOOP or path.is_symlink():
+            raise ConnectorError(f"{path} is a symbolic link; secret files must be plain files "
+                                 "(copy the secret into it instead of linking)", fatal=True) from None
+        raise ConnectorError(f"cannot open {path} ({type(exc).__name__}: {exc.strerror})", fatal=True) from None
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -244,8 +251,8 @@ def write_secret(name: str, data: dict[str, Any]) -> None:
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc:
-        raise ConnectorError(f"cannot write {path} ({type(exc).__name__}); it must be a plain file, not a link",
-                             fatal=True) from None
+        problem = "it is a symbolic link" if exc.errno == errno.ELOOP else exc.strerror
+        raise ConnectorError(f"cannot write {path} ({problem})", fatal=True) from None
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:

@@ -72,7 +72,7 @@ class DiscordConnector:
             code = data.get("code") if isinstance(data, dict) else None
             message = data.get("message") if isinstance(data, dict) else ""
             error = ConnectorError(f"discord {method} {_redact(path)}: HTTP {status} {code or ''} {message}".strip(),
-                                   fatal=status in FATAL_STATUS)
+                                   fatal=status in FATAL_STATUS, auth=status == 401 and auth)
             error.code = code  # type: ignore[attr-defined]
             raise error
         return data

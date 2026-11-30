@@ -30,14 +30,15 @@ def _workflow_package_has_companions(package_dir: cli.Path) -> bool:
     return any(path.name != "workflow.yml" for path in package_dir.iterdir())
 
 
-def _catalog_lists(project_root: cli.Path, workflow_id: str) -> bool:
-    """Whether an active catalog lists ``workflow_id`` (False when none can be read)."""
+def _catalog_lists(project_root: cli.Path, workflow_id: str) -> bool | None:
+    """Whether an active catalog lists ``workflow_id``; None when the catalogs cannot be read."""
     from .catalog import WorkflowCatalog, WorkflowCatalogError
 
     try:
-        return bool(WorkflowCatalog(project_root).get_workflow_info(workflow_id))
+        details = WorkflowCatalog(project_root).get_workflow_version_details(workflow_id)
     except (WorkflowCatalogError, OSError):
-        return False
+        return None
+    return details is not None
 
 
 def _prepare_workflow_add(
@@ -559,14 +560,17 @@ def workflow_add(
         from .._assets import _locate_bundled_workflow
 
         bundled = _locate_bundled_workflow(source)
-        if bundled is not None and not _catalog_lists(project_root, source):
+        # Only a definite "not listed": when the catalog cannot be read, the catalog
+        # path below reports the real error instead of quietly installing the bundle.
+        if bundled is not None and _catalog_lists(project_root, source) is False:
             cli.console.print(
                 f"Workflow '{cli._escape_markup(source)}' is not in the catalog; "
                 "installing the copy bundled with Spec Kit."
             )
             if _workflow_package_has_companions(bundled):
                 cli._install_workflow_package(
-                    project_root, workflows_dir, bundled, str(bundled)
+                    project_root, workflows_dir, bundled, str(bundled),
+                    expected_id=source,
                 )
             else:
                 _validate_and_install_local(

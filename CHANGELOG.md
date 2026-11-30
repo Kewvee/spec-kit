@@ -12,7 +12,8 @@
   - **Login:** read only from `~/.config/specify/autopilot/openbao-approle.json` (mode 600, not a link, owned by you). Never from the environment, so it can't clash with a project's own `BAO_*` variables, and a detached bridge doesn't depend on the shell that started it.
   - **Each fetch:** log in, read, then revoke the login token. The bot token stays only in the bridge's memory.
   - **Source order:** when an `openbao_path` is set, OpenBao is the only token source, and a failure is a clear error with no fallback. Otherwise the order is still `token_env`, then the token file.
-  - **Rotation:** when the chat app rejects the token, the bridge reads OpenBao again, once per bridge process.
+  - **Rotation:** when the chat app rejects the token itself (revoked, expired), the bridge reads OpenBao again, once per rejection. A second rejection right after a re-read stops the bridge. Other errors never trigger a re-read.
+  - **Outages:** if OpenBao is sealed or unreachable when the bridge starts, it waits with backoff (5 s up to 5 min) instead of exiting, until OpenBao answers, a stop is requested or the run ends.
   - **Transport:** plain http only to 127.0.0.1; redirects are refused; an optional `ca_cert` for a private CA.
   - **No leaks:** no secret appears in errors, health, logs or process arguments. A failed revoke is reported as `token_warning`.
 - `chat check`, `chat status` and the health file report `token_source` (where the token comes from, never its value).
@@ -21,7 +22,7 @@
 ### Changed
 
 - The Slack app manifest is for a private channel: `channels:history` is dropped, and its comments say when to add it.
-- Secret files (token files, the Discord webhook, the AppRole login) are opened without following links and refused when other users can read them or they belong to someone else. Errors never echo their content.
+- Secret files (token files, the Discord webhook, the AppRole login) are opened without following links and refused when other users can read them or they belong to someone else. Errors never echo their content. **A token file that is a symbolic link (for example from a dotfiles manager) is now refused:** copy the token into a plain file.
 - The config rejects OpenBao/Vault tokens, secret-ID-shaped values and unknown keys under `chat.openbao`. Long paths and addresses are allowed.
 
 ### Fixed

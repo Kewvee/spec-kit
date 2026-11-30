@@ -392,8 +392,15 @@ def test_the_approle_file_must_be_private_and_is_never_echoed(secrets):
     elsewhere = secrets / "elsewhere.json"
     path.rename(elsewhere)
     path.symlink_to(elsewhere)  # a planted link is never followed
-    with pytest.raises(ConnectorError, match="not a link"):
+    with pytest.raises(ConnectorError, match="symbolic link"):
         connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    path.unlink()
+    elsewhere.rename(path)
+    path.chmod(0o000)
+    with pytest.raises(ConnectorError) as excinfo:  # unreadable: the real reason, not "a link"
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    assert "symbolic link" not in str(excinfo.value)
+    path.chmod(0o600)
 
 
 def test_make_connector_uses_openbao_and_reports_the_revoke_warning(approle):
@@ -408,3 +415,26 @@ def test_a_bad_ca_bundle_is_reported(tmp_path):
     (tmp_path / "bad.pem").write_text("not a certificate", encoding="utf-8")
     with pytest.raises(ConnectorError, match="cannot load"):
         connector_mod.make_http(str(tmp_path / "bad.pem"))
+
+
+def test_odd_openbao_responses_are_clean_errors(approle):
+    for responses in (
+        [(200, {"auth": []})],
+        [(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}), (200, {"data": "not a mapping"}), (204, {})],
+        [(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}), (200, {"data": {"token": FAKE_BOT_TOKEN}}), (204, {})],
+    ):
+        with pytest.raises(ConnectorError) as excinfo:
+            connector_mod.resolve_token("slack", _bao_chat(), FakeHttp(responses))
+        _no_secret_in(str(excinfo.value))
+
+
+def test_the_token_source_matches_what_is_read():
+    chat = _bao_chat(mount="")
+    assert connector_mod.token_source("slack", chat) == "openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack#token"
+
+
+def test_only_a_rejected_token_counts_as_an_auth_error():
+    for error, auth in (("invalid_auth", True), ("token_revoked", True), ("missing_scope", False)):
+        with pytest.raises(ConnectorError) as excinfo:
+            _slack(FakeHttp([(200, {"ok": False, "error": error})])).post("1.0", Out(author="lead", text="hi"))
+        assert excinfo.value.auth is auth and excinfo.value.fatal

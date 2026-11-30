@@ -3238,3 +3238,17 @@ class TestWorkflowAddBundledFallback:
         assert result.exit_code == 0, result.output
         assert calls == ["autopilot-epic"]
         assert not (temp_dir / ".specify" / "workflows" / "autopilot-epic").exists()
+
+    def test_an_unreadable_catalog_is_not_taken_for_not_listed(self, temp_dir, monkeypatch):
+        from specify_cli.workflows import _commands, command_add
+
+        (temp_dir / ".specify" / "workflows").mkdir(parents=True)
+        calls = []
+        monkeypatch.setattr(command_add, "_catalog_lists", lambda root, wid: None)  # offline
+        monkeypatch.setattr(_commands, "_install_workflow_from_catalog",
+                            lambda root, wf_dir, wid, **kw: calls.append(wid))
+        monkeypatch.chdir(temp_dir)
+        result = CliRunner().invoke(app, ["workflow", "add", "autopilot-epic"])
+
+        assert calls == ["autopilot-epic"], result.output  # the catalog path reports the real error
+        assert not (temp_dir / ".specify" / "workflows" / "autopilot-epic").exists()

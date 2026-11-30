@@ -47,8 +47,10 @@ def describe(chat_config: dict[str, Any], provider: str) -> str:
     """Where the token comes from, without any value: for status and check output."""
     section = chat_config.get(provider, {})
     bao = chat_config.get("openbao", {})
-    return (f"openbao {bao.get('address', '')} kv {bao.get('mount', '')}/{section.get('openbao_path', '')}"
-            f"#{section.get('openbao_field') or 'token'}")
+    address = str(bao.get("address") or "").strip().rstrip("/")
+    mount = str(bao.get("mount") or "secret").strip().strip("/") or "secret"  # as settings() reads it
+    path = str(section.get("openbao_path") or "").strip().strip("/")
+    return f"openbao {address} kv {mount}/{path}#{str(section.get('openbao_field') or 'token').strip()}"
 
 
 def settings(chat_config: dict[str, Any]) -> Settings:
@@ -152,7 +154,8 @@ class OpenBao:
     def read_token(self, path: str, field: str) -> tuple[str, str]:
         """(bot token, warning). The warning reports a failed revoke without secrets."""
         login = self._call("login", "POST", f"auth/{self.config.approle_mount}/login", payload=_login_secret())
-        client_token = (login.get("auth") or {}).get("client_token")
+        auth = login.get("auth")
+        client_token = auth.get("client_token") if isinstance(auth, dict) else None
         if not isinstance(client_token, str) or not client_token:
             raise ConnectorError("openbao login: no client token in the response", fatal=True)
         warning = ""
@@ -165,8 +168,12 @@ class OpenBao:
                 # The token read is still good; the login token simply expires by its TTL.
                 warning = (f"{exc}; the login token was not revoked and expires by its TTL "
                            "(allow update on auth/token/revoke-self in the policy)")
-        values = (secret.get("data") or {}).get("data")
-        token = values.get(field) if isinstance(values, dict) else None
+        outer = secret.get("data")
+        values = outer.get("data") if isinstance(outer, dict) else None
+        if not isinstance(values, dict):
+            raise ConnectorError(f"openbao read: {self.config.mount}/{path} is not a KV v2 secret "
+                                 "(check chat.openbao.mount)", fatal=True)
+        token = values.get(field)
         if not isinstance(token, str) or not token.strip():
             raise ConnectorError(f"openbao read: {self.config.mount}/{path} has no string field '{field}'", fatal=True)
         return token.strip(), warning
