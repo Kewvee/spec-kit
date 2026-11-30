@@ -56,11 +56,23 @@ RUN_LINES = {
     "land-rejected": ("blocked", "⚫ final merge held"),
     "landed": ("landed", "🟢 landed"),
 }
-FINAL_STAGES = ("landed", "plan-rejected", "land-rejected", "no-plan")
+FINAL_STAGES = ("landed", "plan-rejected", "land-rejected", "finished-nothing-merged", "no-plan")
 MENTION_RE = re.compile(r"^(?:\s*<@!?[A-Za-z0-9]+>\s*)+")
 GATE_RE = re.compile(r"^(approve|reject)\s+(plan|land)\s+(\S+)\s*(.*)$", re.IGNORECASE | re.DOTALL)
 ANSWER_RE = re.compile(r"^answer\s+(\S+?)[\s:]+(.+)$", re.IGNORECASE | re.DOTALL)
 ACTIVE_SECONDS = 24 * 3600
+# Values that must never reach a chat app, masked in any machine-made text
+# (failure reasons carry pipe stderr and git output).
+SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "***"),
+    (re.compile(r"xox[a-z]-[A-Za-z0-9-]+"), "***"),  # Slack tokens
+    (re.compile(r"[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}"), "***"),  # Discord bot tokens
+    (re.compile(r"(?i)(webhooks/\d+/)[\w-]+"), r"\1***"),  # Discord webhook URLs
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16})\b"), "***"),
+    (re.compile(r"(?i)\b(bearer|bot|basic)\s+[\w.~+/=-]{16,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b((?:[a-z_]*token|secret|password|passwd|api[_-]?key|authorization)\w*\s*[=:]\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),  # credentials in URLs
+)
 
 
 class BridgeError(RuntimeError):
@@ -100,6 +112,7 @@ class Bridge:
         self.recent_posts: list[float] = []
         self._stage: str | None = None
         self.last_error = ""
+        self.soft_errors: list[str] = []  # one thread's failure, reported without stopping the others
         self.backoff_until = 0.0
 
     # ── persistence ──────────────────────────────────────────────────────
@@ -116,10 +129,14 @@ class Bridge:
 
     def tick(self) -> dict[str, Any]:
         if self.needs_replay_confirmation():
-            self.last_error = ("the journal already has messages but this chat app has none: run "
-                               "`autopilot.py chat replay --confirm` to post the history, or start fresh")
-            self.write_health(blocked=True)
-            return {"blocked": "replay confirmation needed"}
+            confirmed = read_json_lenient(self.path)
+            if isinstance(confirmed, dict) and confirmed.get("replay_confirmed"):
+                self.state = confirmed  # `chat replay --confirm` ran while this bridge waited
+            else:
+                self.last_error = ("the journal already has messages but this chat app has none: run "
+                                   "`autopilot.py chat replay --confirm` to post the history, or start fresh")
+                self.write_health(blocked=True)
+                return {"blocked": "replay confirmation needed"}
         if self.fresh:
             self.fresh = False
             self.save()
@@ -128,9 +145,10 @@ class Bridge:
         delivered = 0
         if self.clock() >= self.backoff_until:
             try:
+                self.soft_errors = []
                 handled = self.listen()
                 delivered = self.deliver()
-                self.last_error = ""
+                self.last_error = "; ".join(self.soft_errors)[:1000]
                 self.state["last_ok_at"] = now_iso()
             except ConnectorError as exc:
                 self.last_error = str(exc)
@@ -195,7 +213,13 @@ class Bridge:
             return 0
         for key in self.active_threads():
             info = self.state["threads"][key]
-            messages, info["cursor"] = self.connector.fetch(info["ref"], info.get("cursor"))
+            try:
+                messages, info["cursor"] = self.connector.fetch(info["ref"], info.get("cursor"))
+            except ConnectorError as exc:
+                if exc.fatal or exc.retryable:
+                    raise
+                self.soft_errors.append(f"{key}: {exc}")  # e.g. a deleted thread: keep serving the rest
+                continue
             for message in messages:
                 if not message.is_bot and message.author_id == self.owner_id:
                     self.handle(key, info["ref"], message)
@@ -218,7 +242,10 @@ class Bridge:
         kind, action = self.classify(key, text)
         # The owner's words go into the journal first, so the thread reads in order.
         chat.post(self.root, key, "owner", text, kind=kind, origin={"provider": self.provider, "ref": message.ref})
-        reply, ok = action() if action else ("", True)
+        try:
+            reply, ok = action() if action else ("", True)
+        except Exception as exc:  # noqa: BLE001 - a failed command must not take the bridge down
+            reply, ok = f"That command failed: {public_text(self.root, exc, 300)}", False
         if reply:
             chat.post(self.root, key, "autopilot", reply, kind="reply")
         try:
@@ -239,7 +266,7 @@ class Bridge:
                     by=f"product owner ({self.provider} {self.owner_id})", via=self.provider, note=why,
                     expected_run=run, cli=CLI,
                 )
-                return _approval_reply(which.lower(), verb.lower(), code, out), code == 0
+                return public_text(self.root, _approval_reply(which.lower(), verb.lower(), code, out), 400), code == 0
 
             return "command", decide
         answer = ANSWER_RE.match(text)
@@ -273,7 +300,7 @@ class Bridge:
         if code == 0:
             rest = f" Still waiting: {', '.join(out['still_open'])}." if out.get("still_open") else ""
             return f"Recorded as the answer to {question_id}; it is now a team decision.{rest}", True
-        return f"Could not record that answer: {out.get('error')}", False
+        return f"Could not record that answer: {public_text(self.root, out.get('error'), 300)}", False
 
     # ── 3. journal → chat app ────────────────────────────────────────────
 
@@ -331,7 +358,13 @@ class Bridge:
             if info.get("ref"):
                 title, status, tags = self.thread_header(key)
                 if info.get("status") != status:
-                    self.connector.set_status(info["ref"], title, status, tags)
+                    try:
+                        self.connector.set_status(info["ref"], title, status, tags)
+                    except ConnectorError as exc:
+                        if exc.fatal or exc.retryable:
+                            raise
+                        self.soft_errors.append(f"{key} status: {exc}")
+                        continue
                     info["status"] = status
                     self.save()
         return delivered
@@ -384,6 +417,23 @@ class Bridge:
 # ── rendering ────────────────────────────────────────────────────────────────
 
 
+def public_text(root: Path, text: Any, limit: int = 200) -> str:
+    """Machine-made text (failure reasons, errors) made fit to leave the machine.
+
+    Failure reasons can hold the tail of a pipe's stderr or git's output. Before
+    they go to the chat app: one line, clipped, secret-looking values masked,
+    and the repository and home paths shortened, so no raw output, credential
+    or directory layout of this server is posted.
+    """
+    clean = " ".join(str(text or "").split())
+    for pattern, replacement in SECRET_PATTERNS:
+        clean = pattern.sub(replacement, clean)
+    for prefix, short in ((str(root.resolve()), "."), (str(root), "."), (str(Path.home()), "~")):
+        if len(prefix) > 1:
+            clean = re.sub(re.escape(prefix) + r"(?![\w.-])", short, clean)
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+
 def _epic_of(key: str) -> str | None:
     match = re.fullmatch(r"r\d{4}-[0-9a-f]+-(.+)", key)
     return match.group(1) if match else None
@@ -401,7 +451,7 @@ def _digest(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _approval_reply(gate: str, verb: str, code: int, out: dict[str, Any]) -> str:
     if code != 0 and not out.get("verdict"):
-        return f"Could not {verb} the {gate}: {out.get('error') or out}"
+        return f"Could not {verb} the {gate}: {out.get('error') or 'unknown error'}"
     if verb == "reject":
         return f"The {gate} is rejected for run {out.get('run_id')}. Nothing more happens until the lead revises it."
     if gate == "plan":
@@ -420,7 +470,8 @@ def status_text(root: Path) -> str:
     if "epics" not in status:
         return f"Stage: {status['stage']}."
     lines = [f"Run {status.get('run_id')}: {status['stage']}, agent calls ≈ {status.get('agent_calls_used')}."]
-    lines += [f"• {e['id']}: {e['status']}" + (f" ({e['reason'][:120]})" if e.get("reason") else "") for e in status["epics"]]
+    lines += [f"• {e['id']}: {e['status']}" + (f" ({public_text(root, e['reason'], 120)})" if e.get("reason") else "")
+              for e in status["epics"]]
     if status.get("questions_for_human"):
         lines.append("Questions for you: " + ", ".join(q["id"] for q in status["questions_for_human"]))
     return "\n".join(lines)
@@ -439,7 +490,7 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
     epic = state["epics"].get(epic_id) if epic_id else None
     run_key = chat.run_thread(run)
     epic_key = chat.epic_thread(run, epic_id) if epic else ""
-    reason = str(event.get("reason", ""))[:500]
+    reason = public_text(root, event.get("reason", ""), 300)  # may hold pipe stderr: never post it raw
     meta = {"run": run, "event": name, "epic": epic_id}
     if name == "planned" and event.get("run") == run:
         return [_message(run_key, "lead", plan_text(config, state), "plan", True, **meta)]
@@ -511,7 +562,7 @@ def report_text(root: Path, state: dict[str, Any]) -> str:
     lines = [f"**Run {run} finished**: {counts}." + (f" Halted: {summary['halted']}." if summary["halted"] else "")]
     stuck = [e for e in summary["epics"] if e["status"] in ("failed", "escalated", "blocked")]
     for epic in stuck:
-        lines.append(f"• {epic['id']} {epic['status']}: {epic['reason'][:200]}")
+        lines.append(f"• {epic['id']} {epic['status']}: {public_text(root, epic['reason'], 200)}")
     if summary["counts"].get("merged"):
         lines += ["", f"Merged work is on `{state['integration_branch']}`. Report: `.specify/autopilot/report.md`.",
                   f"Reply `approve land {run}` to merge it into `{state['base_branch']}`, or `reject land {run} <why>`."]

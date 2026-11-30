@@ -251,3 +251,25 @@ def test_a_reviewer_that_commits_is_caught(project):
     (project / args["review_file"]).write_text(json.dumps({"verdict": "pass", "findings": []}), encoding="utf-8")
     _, decided = _cli(project, "decide")
     assert decided["status"] == "escalated"
+
+
+def test_the_reviewer_message_tells_the_real_outcome(project):
+    from autopilot_core import chat
+
+    finding = {"id": "R1", "severity": "major", "summary": "empty report crashes"}
+    args = _green_gate(project)
+    tasks = project / FEATURE / "tasks.md"
+    for _ in range(4):
+        (project / args["review_file"]).write_text(json.dumps({"verdict": "fail", "findings": [finding]}),
+                                                   encoding="utf-8")
+        _, decided = _cli(project, "decide")
+        if decided["finished"]:
+            break
+        tasks.write_text(tasks.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
+        _, out = _cli(project, "gate")
+        args = dict(part.split("=", 1) for part in out["review_args"].split())
+    assert decided["status"] in ("escalated", "failed")
+    reviews = [m["text"] for m in chat.load_thread(project, "003-export") if m["author"] == "reviewer"]
+    assert len(reviews) >= 2 and "sent back as fix tasks" in reviews[0]
+    # The last review ended the pipe: it must not claim the findings were sent back.
+    assert f"pipe {decided['status']}" in reviews[-1] and "sent back" not in reviews[-1]

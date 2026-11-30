@@ -56,7 +56,7 @@ human team, from a phone if they like.
             │                                    │                          │
             └──────────── append ────────────────┴──────────────────────────┘
                                    ▼
-          Journal: .specify/autopilot/threads/<thread>.jsonl   (in git, platform-neutral)
+          Journal: .specify/autopilot/threads/<thread>.jsonl   (local, platform-neutral)
                  │                                   ▲
        render    │                                   │ owner replies (journaled)
                  ▼                                   │
@@ -92,9 +92,11 @@ Rules that keep this robust:
 
 - **Keys carry the run ID.** A later run's epic `E1` never mixes with an old
   one. The run ID is created by `plan-check`, for example `r1127-4f2a`.
-- **The journal is committed.** The state directory's `.gitignore` lets
-  `threads/*.jsonl` through. `land` commits it together with the merge, and when
-  a run ends without landing, the `run` command offers to commit it.
+- **The journal stays local.** The state directory's `.gitignore` covers
+  `threads/`, and `land` does not commit it: it holds the owner's notes,
+  product answers and review findings, which must not reach a pushed
+  (possibly public) branch. (Changed after the security review; the first
+  version committed it on land.)
 - **Runtime-only, never part of an epic's diff.** Threads live in the
   conductor's checkout only. Like all of `.specify/autopilot/`, they are
   excluded from epic commits, review diffs and read-only fingerprints (see §12).

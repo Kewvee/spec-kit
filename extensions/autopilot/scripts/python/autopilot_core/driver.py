@@ -1087,24 +1087,8 @@ def land(root: Path, config: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     state["landed_commit"] = git(root, "rev-parse", "HEAD")
     save_state(root, state)
     log(root, "landed", run=run_id(state), commit=state["landed_commit"])
-    journal = _commit_journal(root, state)
-    return 0, {"landed": True, "commit": state["landed_commit"], "epics": [e["id"] for e in merged],
-               "journal_commit": journal}
-
-
-def _commit_journal(root: Path, state: dict[str, Any]) -> str | None:
-    """Record the team's conversation with the landed work (the threads are the team's memory)."""
-    threads = ".specify/autopilot/threads"
-    if not (root / threads).is_dir():
-        return None
-    git(root, "--literal-pathspecs", "add", "--", threads, check=False)
-    if git_ok(root, "diff", "--cached", "--quiet", "--", threads):
-        return None
-    if not git_ok(root, *identity_args(root), "commit", "-q", "-m",
-                  f"autopilot: team journal for run {run_id(state)}", "--", threads):
-        git(root, "reset", "-q", "--", threads, check=False)
-        return None
-    return git(root, "rev-parse", "HEAD")
+    # The team journal is not committed: it stays local (see STATE_GITIGNORE).
+    return 0, {"landed": True, "commit": state["landed_commit"], "epics": [e["id"] for e in merged]}
 
 
 def _verified_candidate(

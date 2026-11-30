@@ -19,12 +19,14 @@ import json
 import urllib.parse
 from typing import Any
 
-from .connector import TAG_NAMES, Caps, ConnectorError, Http, Inbound, Out, read_secret, split_text, write_secret
+from .connector import (TAG_NAMES, Caps, ConnectorError, Http, Inbound, Out, forget_secret, read_secret, split_text,
+                        write_secret)
 
 API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://github.com/github/spec-kit, 1.0)"
 MAX_TEXT = 2000
 ARCHIVED_CODES = {50083}  # "Thread is archived"
+WEBHOOK_GONE_CODES = {10015, 50027}  # "Unknown Webhook", "Invalid Webhook Token"
 FATAL_STATUS = {401, 403}
 WEBHOOK_NAME = "spec-kit autopilot"
 
@@ -37,6 +39,9 @@ class DiscordConnector:
     def __init__(self, settings: dict[str, Any], token: str, http: Http) -> None:
         self.forum = str(settings.get("forum_channel_id", "")).strip()
         self.owner = str(settings.get("owner_id", "")).strip()
+        if self.forum and not self.forum.isdigit():
+            # It goes into API paths and the webhook's secret file name: digits only.
+            raise ConnectorError("chat.discord.forum_channel_id must be the forum's numeric ID", fatal=True)
         self.token = token
         self.http = http
         self._tags: dict[str, str] | None = None
@@ -60,9 +65,9 @@ class DiscordConnector:
         if status == 429:
             retry = data.get("retry_after") if isinstance(data, dict) else None
             retry = retry or response_headers.get("Retry-After") or response_headers.get("retry-after") or 5
-            raise ConnectorError(f"discord {method} {path}: rate limited", retryable=True, retry_after=float(retry))
+            raise ConnectorError(f"discord {method} {_redact(path)}: rate limited", retryable=True, retry_after=float(retry))
         if status >= 500:
-            raise ConnectorError(f"discord {method} {path}: HTTP {status}", retryable=True)
+            raise ConnectorError(f"discord {method} {_redact(path)}: HTTP {status}", retryable=True)
         if status >= 400:
             code = data.get("code") if isinstance(data, dict) else None
             message = data.get("message") if isinstance(data, dict) else ""
@@ -136,10 +141,19 @@ class DiscordConnector:
     # ── posting ──────────────────────────────────────────────────────────
 
     def _execute(self, payload: dict[str, Any], thread: str | None) -> dict[str, Any]:
-        hook = self.webhook()
         query = {"wait": "true", **({"thread_id": thread} if thread else {})}
-        return self._call("POST", f"/webhooks/{hook['id']}/{hook['token']}?{urllib.parse.urlencode(query)}",
-                          payload, auth=False)
+        for attempt in range(2):
+            hook = self.webhook()
+            try:
+                return self._call("POST", f"/webhooks/{hook['id']}/{hook['token']}?{urllib.parse.urlencode(query)}",
+                                  payload, auth=False)
+            except ConnectorError as exc:
+                if attempt or getattr(exc, "code", None) not in WEBHOOK_GONE_CODES:
+                    raise
+                # Deleted or revoked (the fix for a leaked webhook URL): drop it and make a new one.
+                self._webhook = None
+                forget_secret(self._webhook_secret())
+        raise AssertionError("unreachable")
 
     def _payload(self, message: Out, text: str) -> dict[str, Any]:
         mention = message.mention_owner and self.owner
@@ -177,7 +191,14 @@ class DiscordConnector:
         return refs
 
     def set_status(self, thread: str, title: str, status: str, tags: list[str]) -> None:
-        self._call("PATCH", f"/channels/{thread}", {"applied_tags": self._tag_ids(tags)})
+        payload = {"applied_tags": self._tag_ids(tags)}
+        try:
+            self._call("PATCH", f"/channels/{thread}", payload)
+        except ConnectorError as exc:
+            if getattr(exc, "code", None) not in ARCHIVED_CODES:
+                raise
+            # An archived post only takes edits that also unarchive it.
+            self._call("PATCH", f"/channels/{thread}", {**payload, "archived": False})
 
     # ── reading ──────────────────────────────────────────────────────────
 

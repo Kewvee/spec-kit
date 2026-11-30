@@ -454,11 +454,14 @@ def test_a_landed_run_must_be_archived_before_the_next_plan(make_project):
     git(root, "commit", "-q", "-m", "install autopilot")
     from autopilot_core import chat
 
-    chat.post(root, chat.run_thread(run), "owner", "Ship it.", kind="note")  # said after the last commit
+    chat.post(root, chat.run_thread(run), "owner", "Ship it.", kind="note")
     code, out, _ = _cli(root, "approve", "land")
-    assert code == 0 and out["land"]["journal_commit"]
-    assert git(root, "log", "-1", "--format=%s") == f"autopilot: team journal for run {run}"
-    assert f".specify/autopilot/threads/{run}-E1.jsonl" in git(root, "ls-files")
+    assert code == 0 and out["land"]["landed"], out
+    # The team journal (owner notes, product answers) never goes into the base branch.
+    assert git(root, "log", "-1", "--format=%s").startswith("autopilot: land run")
+    assert "threads/" not in git(root, "ls-files", ".specify/autopilot")
+    assert not git(root, "status", "--porcelain", "--", ".specify/autopilot/threads")
+    assert chat.load_thread(root, chat.run_thread(run))[-1]["text"] == "Ship it."
     code, out, _ = _cli(root, "plan-check", "--reset")
     assert code == 1 and "new-run" in out["problems"][0]
     code, out, _ = _cli(root, "new-run")
@@ -484,7 +487,7 @@ def test_land_verifies_the_combination_when_the_base_moved(make_project):
     # main fast-forwarded to the verified merge; the scratch worktree is gone.
     head = git(root, "rev-parse", "HEAD")
     assert head == out["land"]["commit"] or git(root, "rev-parse", "HEAD~1") == out["land"]["commit"]
-    assert "_land" not in git(root, "worktree", "list")
+    assert not any(line.split()[0].endswith("/_land") for line in git(root, "worktree", "list").splitlines())
 
 
 def test_withdrawn_stop_does_not_end_the_run(make_project):

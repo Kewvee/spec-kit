@@ -28,6 +28,7 @@ class FakeApp:
         self.typed: dict[str, list[Inbound]] = {}
         self.reactions: list[tuple[str, bool]] = []
         self.fail_next: ConnectorError | None = None
+        self.broken: set[str] = set()  # threads someone deleted in the app
         self.counter = 0
 
     def _ref(self) -> str:
@@ -53,10 +54,16 @@ class FakeApp:
         self.threads[thread]["messages"].append(message)
         return [self._ref()]
 
+    def _gone(self, thread) -> None:
+        if thread in self.broken:
+            raise ConnectorError(f"slack: thread {thread} not found")
+
     def set_status(self, thread, title, status, tags):
+        self._gone(thread)
         self.threads[thread].update(status=status, tags=tags)
 
     def fetch(self, thread, cursor):
+        self._gone(thread)
         fresh = self.typed.pop(thread, [])
         return fresh, f"c{self.counter}"
 
@@ -282,3 +289,96 @@ def test_status_reports_chat_health(make_project):
     _enable_chat(root)
     status = _cli(root, "status")[1]["chat"]
     assert status["provider"] == "slack" and status["bridge_running"] is False
+
+
+def test_failure_reasons_leave_the_machine_without_secrets_or_paths(tmp_path):
+    home = str(Path.home())
+    raw = (f"Traceback\n  File \"{tmp_path}/src/app.py\", line 3\nSLACK_BOT_TOKEN=xoxb-1-2-abc "
+           f"Authorization: Bearer {'a' * 30} https://discord.com/api/webhooks/1/hook-token "
+           f"resolve in {home}/work/proj.autopilot/E1")
+    text = bridge_mod.public_text(tmp_path, raw, 1000)
+    for secret in ("xoxb-1-2-abc", "a" * 30, "hook-token", str(tmp_path), home):
+        assert secret not in text
+    assert "\n" not in text and "./src/app.py" in text and "~/work/proj.autopilot/E1" in text
+    assert len(bridge_mod.public_text(tmp_path, "x" * 500, 120)) == 120
+
+
+# ── fixes from the review of the first version ───────────────────────────────
+
+
+def test_unquoted_discord_ids_are_read_as_ids(tmp_path):
+    from autopilot_core import config as config_mod
+
+    path = tmp_path / "c.yml"
+    path.write_text("chat:\n  provider: discord\n  discord:\n    forum_channel_id: 123456789012345678\n"
+                    "    owner_id: 234567890123456789\n", encoding="utf-8")
+    discord = config_mod.load_config(tmp_path, path)["chat"]["discord"]
+    assert discord["forum_channel_id"] == "123456789012345678" and discord["owner_id"] == "234567890123456789"
+
+
+def test_replay_confirmed_while_the_bridge_waits_takes_effect(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    run = _plan(root)
+    chat.post(root, chat.run_thread(run), "owner", "An old note.", kind="note")
+    bridge, app = _bridge(root)
+    assert bridge.tick() == {"blocked": "replay confirmation needed"}
+    bridge_mod.confirm_replay(root, load_config(root))  # `chat replay --confirm` from another process
+    assert "blocked" not in bridge.tick()
+    _, thread = app.thread_by_title(f"Run {run}")
+    assert any("An old note." in m.text for m in thread["messages"])
+
+
+def test_one_broken_thread_does_not_stop_the_others(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    run = _plan(root)
+    bridge, app = _bridge(root)
+    bridge.tick()
+    epic_key = chat.epic_thread(run, "E1")
+    chat.post(root, epic_key, "dev-E1", "Starting.")
+    bridge.tick()
+    run_ref, _ = app.thread_by_title(f"Run {run}")
+    e1_ref, _ = app.thread_by_title("E1 · Epic alpha")
+    app.broken.add(run_ref)  # the owner deleted the run's thread in the app
+    chat.post(root, epic_key, "dev-E1", "Halfway.")
+    app.say(e1_ref, "Keep it small.")
+    result = bridge.tick()
+    assert app.threads[e1_ref]["messages"][-1].text == "Halfway." and result.get("pending", 0) == 0
+    assert any(m["author"] == "owner" and m["text"] == "Keep it small." for m in chat.load_thread(root, epic_key))
+    assert chat.run_thread(run) in bridge.last_error
+
+
+def test_a_failing_command_is_answered_not_fatal(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    run = _plan(root)
+    bridge, app = _bridge(root)
+    bridge.tick()
+    ref, thread = app.thread_by_title(f"Run {run}")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError(f"git failed in {root}/.git: token=xoxb-1-2-abc")
+
+    monkeypatch.setattr(driver, "approve", broken)
+    app.say(ref, f"approve plan {run}")
+    bridge.tick()
+    reply = thread["messages"][-1].text
+    assert reply.startswith("That command failed") and str(root) not in reply and "xoxb-1-2-abc" not in reply
+    assert app.reactions[-1][1] is False
+    app.say(ref, "status")  # the bridge is still serving, and does not redo the failed command
+    bridge.tick()
+    assert thread["messages"][-1].text.startswith(f"Run {run}:")
+
+
+def test_the_bridge_exits_when_a_run_ends_with_nothing_merged(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _enable_chat(root)
+    real = driver.run_status
+    monkeypatch.setattr(driver, "run_status", lambda r: {**real(r), "stage": "finished-nothing-merged"})
+
+    def no_sleep(_seconds):
+        raise AssertionError("the bridge kept polling after the run was over")
+
+    bridge = bridge_mod.Bridge(root, config, FakeApp())
+    bridge.tick()  # connected; nothing left to deliver
+    code, out = bridge_mod.serve(root, config, connector=FakeApp(), sleep=no_sleep)
+    assert code == 0 and out["ok"] is True

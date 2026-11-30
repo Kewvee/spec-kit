@@ -57,7 +57,7 @@ from autopilot_core import bridge, chat, driver, gate, team  # noqa: E402
 from autopilot_core.connector import ConnectorError  # noqa: E402
 from autopilot_core.config import ConfigError, load_config  # noqa: E402
 from autopilot_core.spec import FeatureError  # noqa: E402
-from autopilot_core.util import GitError, repo_root  # noqa: E402
+from autopilot_core.util import GitError, hide_env, repo_root  # noqa: E402
 
 
 def _emit(code: int, payload: dict) -> int:
@@ -144,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = repo_root(Path.cwd())
         config = load_config(root)
+        # Only the bridge reads a chat token (in this process); no agent, check or test run gets it.
+        hide_env(*(str(config["chat"][p].get("token_env") or "") for p in ("slack", "discord")))
         if args.command == "preflight":
             return _emit(*driver.preflight(root, config, args.requirements, args.baseline))
         if args.command == "plan-check":

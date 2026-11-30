@@ -424,3 +424,29 @@ def test_timeout_kills_the_whole_process_tree(tmp_path):
             break
         time.sleep(0.1)
     assert not util.pid_alive(child)
+
+
+# ── what stays on this machine ───────────────────────────────────────────────
+
+
+def test_the_team_journal_is_ignored_even_by_an_older_gitignore(tmp_path):
+    state = util.ensure_state_dir(tmp_path)
+    assert "threads" not in (state / ".gitignore").read_text(encoding="utf-8")
+    (state / ".gitignore").write_text(
+        "*\n!.gitignore\n!epics.json\n# The team journal is the team's memory: it is committed.\n"
+        "!threads/\n!threads/*.jsonl\n", encoding="utf-8")
+    util.ensure_state_dir(tmp_path)
+    upgraded = (state / ".gitignore").read_text(encoding="utf-8")
+    assert "threads" not in upgraded and "!epics.json" in upgraded
+
+
+def test_hidden_variables_never_reach_child_processes(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(util, "_HIDDEN_ENV", set())
+    monkeypatch.setenv("AP_TEST_BOT_TOKEN", "secret-value")
+    monkeypatch.setenv("AP_TEST_VISIBLE", "fine")
+    util.hide_env("AP_TEST_BOT_TOKEN", "")
+    probe = [sys.executable, "-c", "import os; print(os.environ.get('AP_TEST_BOT_TOKEN'), os.environ.get('AP_TEST_VISIBLE'))"]
+    assert util.run(probe, tmp_path).stdout.split() == ["None", "fine"]
+    assert util.run(probe, tmp_path, env={"EXTRA": "1"}).stdout.split() == ["None", "fine"]

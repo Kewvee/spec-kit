@@ -140,14 +140,14 @@ To halt new work: `/speckit.autopilot.run stop` (running pipes finish). To check
 The team's conversation can be followed and steered from one chat app. Each run has a thread, and so does each epic. The epic threads carry the developer's questions, the lead's answers, gate and review results, decisions and merges. You reply there instead of in the agent chat. Set it up with `/speckit.autopilot.chat connect slack` (or `discord`).
 
 ```text
- developer / lead / reviewer / gate ──append──► journal (.specify/autopilot/threads/*.jsonl, in git)
+ developer / lead / reviewer / gate ──append──► journal (.specify/autopilot/threads/*.jsonl, local)
                                                    │ ▲
                          agents read thread.md ◄───┘ │ your replies (only your account's)
                                                      │
                                          bridge (one process, no AI) ◄──► Slack channel | Discord forum
 ```
 
-- **The journal is the memory.** Every message is appended to `.specify/autopilot/threads/` in the repository, without touching the network. A chat outage, a bad token or a rate limit never stops the team. Before every step, each developer reads its epic's thread as `context/thread.md`, together with your notes to the whole team.
+- **The journal is the memory.** Every message is appended to `.specify/autopilot/threads/`, without touching the network. The journal stays on this machine: git ignores it and `land` never commits it, because it holds your notes, product answers and review findings, which must not reach a pushed (possibly public) branch. A chat outage, a bad token or a rate limit never stops the team. Before every step, each developer reads its epic's thread as `context/thread.md`, together with your notes to the whole team.
 - **The bridge is the only network user.** `autopilot.py chat bridge` posts new journal messages and polls the active threads for your replies, every `chat.poll_seconds`. It starts by itself when a plan is checked or the drive starts, and stops once the run is over and everything is delivered.
 - **Only you count.** Replies are accepted only from `chat.<app>.owner_id`. Everyone else's messages, and bots', are ignored and never reach an agent.
 - **What you can say.** In the run thread:
@@ -169,7 +169,7 @@ The team's conversation can be followed and steered from one chat app. Each run 
 | Hidden metadata | Slack message metadata on every message | none (the journal holds it) |
 | Commands outside a thread | yes, top-level messages go to the run thread | no, reply in a post |
 
-Secrets never go in the config. The bot token is read from the environment variable named by `chat.<app>.token_env`, or from `~/.config/specify/autopilot/<app>-token` (mode 600). The file is preferred, because an agent with shell access can read its own environment. Discord's speaker webhook is stored next to it. Put the IDs (`channel_id` / `forum_channel_id`, `owner_id`) in `local-config.yml`. Slack's free plan works: the journal keeps what Slack hides after 90 days. `autopilot.py chat status` (also part of `status`) reports the bridge, pending messages and the last error.
+Secrets never go in the config. The bot token is read from the environment variable named by `chat.<app>.token_env`, or from `~/.config/specify/autopilot/<app>-token` (mode 600; a file other users can read is refused). The autopilot removes the variable from every process it starts (agents, checks, test runs), so only the bridge holds the token. Either way, anything running as your user can read the file or your shell's environment: give the bot no more permissions than listed here. Discord's speaker webhook is stored next to it. Put the IDs (`channel_id` / `forum_channel_id`, `owner_id`) in `local-config.yml`. Slack's free plan works: the journal keeps what Slack hides after 90 days. `autopilot.py chat status` (also part of `status`) reports the bridge, pending messages and the last error.
 
 ## Headless and CI
 
@@ -298,7 +298,7 @@ Configuration is layered like every extension's: `autopilot-config.yml`, then `l
 | `.specify/autopilot/log.jsonl`, `logs/` | Events and each pipe's CLI output |
 | `.specify/autopilot/report.md` | Run report shown at the final gate |
 | `.specify/autopilot/approvals.json` | The product owner's verdicts on both gates for the current run |
-| `.specify/autopilot/threads/` | The team journal: one thread per run and per epic (committed; the team's memory) |
+| `.specify/autopilot/threads/` | The team journal: one thread per run and per epic (local, never committed; the team's memory) |
 | `.specify/autopilot/chat/` | The bridge's delivery state, health and lock (local) |
 | `.specify/autopilot/runs/<run-id>/` | Earlier runs, archived by `new-run` |
 | `<worktree>/.specify/autopilot/pipes/<feature>/` | `pipe.json`, `gate-N.md`, `review-N.diff`, `review-N.json` |

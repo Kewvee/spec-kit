@@ -29,13 +29,20 @@ FATAL = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "tok
          "channel_not_found", "not_in_channel", "is_archived", "no_permission", "ekm_access_denied"}
 ICONS = {"lead": ":compass:", "reviewer": ":mag:", "autopilot": ":robot_face:"}
 MAX_TEXT = 3500
+# Message subtypes that are still a person (or our bot) speaking: a reply also
+# sent to the channel, a message with a file. Joins, edits and deletions are not.
+SPOKEN = {None, "", "thread_broadcast", "file_share", "bot_message"}
 
 
 def mrkdwn(text: str) -> str:
-    """Our Markdown subset to Slack mrkdwn: escape, bold, links."""
+    """Our Markdown subset to Slack mrkdwn: escape, bold, links.
+
+    Links keep their address visible: agents write these messages, and a masked
+    link (``<url|innocent text>``) would let one hide where it points.
+    """
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
-    return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"<\2|\1>", text)
+    return re.sub(r"\[([^\]]+)\]\((https?://[^)\s|]+)\)", r"\1 (<\2>)", text)
 
 
 class SlackConnector:
@@ -152,7 +159,7 @@ class SlackConnector:
         fresh = sorted((m for m in raw if float(m.get("ts", 0)) > float(after) and m.get("ts") != thread),
                        key=lambda m: float(m["ts"]))
         newest = max([after] + [str(m["ts"]) for m in fresh], key=float)
-        return [self._inbound(m) for m in fresh if not m.get("subtype") or m.get("subtype") == "bot_message"], newest
+        return [self._inbound(m) for m in fresh if m.get("subtype") in SPOKEN], newest
 
     def fetch_top_level(self, cursor: str | None) -> tuple[list[Inbound], str]:
         if cursor is None:
@@ -162,7 +169,7 @@ class SlackConnector:
                         and (not m.get("thread_ts") or m.get("thread_ts") == m.get("ts"))),
                        key=lambda m: float(m["ts"]))
         newest = max([cursor] + [str(m["ts"]) for m in fresh], key=float)
-        return [self._inbound(m) for m in fresh if not m.get("subtype")], newest
+        return [self._inbound(m) for m in fresh if m.get("subtype") in SPOKEN - {"bot_message"}], newest
 
     def acknowledge(self, thread: str, ref: str, ok: bool) -> None:
         try:

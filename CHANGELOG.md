@@ -9,7 +9,7 @@
 ### Added
 
 - **Team chat** for the autopilot (Slack or Discord, one at a time), per the design in `extensions/autopilot/design/team-chat.md`.
-  - **Team journal.** The team's conversation is stored in `.specify/autopilot/threads/`, one thread per run and per epic, and committed when a run lands. Developers, the lead, the gate and the reviewer append to it without network access. Each developer step reads its epic's thread as `context/thread.md`, including the product owner's notes.
+  - **Team journal.** The team's conversation is stored in `.specify/autopilot/threads/`, one thread per run and per epic. It stays on this machine: git ignores it and `land` never commits it. Developers, the lead, the gate and the reviewer append to it without network access. Each developer step reads its epic's thread as `context/thread.md`, including the product owner's notes.
   - **Bridge.** `autopilot.py chat bridge` is a single background process: it mirrors the journal and scheduler events, delivers in order with live status, and reads replies from the owner's account only. It is the only part of the autopilot that uses the network.
     - **Owner commands:** gates (`approve|reject plan|land <run-id>`, exact phrase only), answers, `stop`, `resume`, `status`, and free-form notes.
     - **Safety:** a flood guard folds a backlog into one digest, a replay guard stops a newly connected app from posting history unprompted, and a health file reports problems.
@@ -20,9 +20,30 @@
   - **Config and secrets.** A `chat` section in `autopilot-config.yml`. Tokens come from an environment variable or `~/.config/specify/autopilot/<app>-token`, never from the config. Values that look like tokens are rejected.
 - `status` reports the chat connection.
 
+### Security
+
+- Failure reasons, status lines and command errors are cleaned before they go to the chat app: one line, clipped, secret-looking values masked, and server paths shortened. Raw pipe output never leaves the machine.
+- The configured bot token variables are removed from every process the autopilot starts (agents, checks, test and install scripts). Only the bridge reads the token.
+- HTTP calls never follow redirects, so the token is never sent to another host or over plain http.
+- A token file that other users can read is refused. The secrets folder is mode 700, and secret files are written mode 600 without following symlinks.
+- Discord: the webhook token is hidden in every error message, and a deleted or revoked webhook is replaced automatically.
+- Slack: links show their address instead of hiding it behind text.
+- The Discord forum ID and `token_env` are validated before use.
+- The setup guide grants the Discord bot's extra permissions on the project forum only, and recommends a private Slack channel.
+
 ### Fixed
 
 - The fallback config parser read `none` as null; it now matches PyYAML.
+- Bridge:
+  - `chat replay --confirm` takes effect while the bridge is already waiting.
+  - One deleted or unreadable thread no longer blocks delivery to the others.
+  - A failing chat command is answered with the error instead of crashing the bridge.
+  - The bridge exits after a run that merged nothing.
+  - A truncated HTTP response is retried instead of crashing the bridge.
+- Slack replies sent with "Also send to channel" or with a file attached are read.
+- Discord status changes reopen an archived post.
+- The reviewer's message reports the real outcome when its findings end the pipe.
+- Unquoted Discord IDs in the config are read as IDs.
 
 ## [1.4.5-autopilot.2] - 2026-11-27
 

@@ -42,6 +42,11 @@ def test_tokens_come_from_the_environment_or_a_private_file(tmp_path, monkeypatc
         connector_mod.read_token("slack", chat)
     assert excinfo.value.fatal
     (tmp_path / "slack-token").write_text("xoxb-file\n", encoding="utf-8")
+    (tmp_path / "slack-token").chmod(0o644)
+    with pytest.raises(ConnectorError) as excinfo:  # readable by other users: refused
+        connector_mod.read_token("slack", chat)
+    assert excinfo.value.fatal and "chmod 600" in str(excinfo.value) and "xoxb-file" not in str(excinfo.value)
+    (tmp_path / "slack-token").chmod(0o600)
     assert connector_mod.read_token("slack", chat) == "xoxb-file"
     monkeypatch.setenv("TEST_SLACK_TOKEN", "xoxb-env")
     assert connector_mod.read_token("slack", chat) == "xoxb-env"
@@ -55,7 +60,8 @@ def _slack(http):
 
 
 def test_slack_mrkdwn_escapes_and_converts():
-    assert mrkdwn("**E1** <script> & [docs](https://x.y/z)") == "*E1* &lt;script&gt; &amp; <https://x.y/z|docs>"
+    assert mrkdwn("**E1** <script> & [docs](https://x.y/z)") == "*E1* &lt;script&gt; &amp; docs (<https://x.y/z>)"
+    assert mrkdwn("<!channel> [a](https://x.y|<!here>)") == "&lt;!channel&gt; [a](https://x.y|&lt;!here&gt;)"
 
 
 def test_slack_thread_is_a_header_with_replies_and_metadata():
@@ -165,6 +171,15 @@ def test_discord_errors_never_reveal_the_webhook_token(secrets):
     assert excinfo.value.fatal and "hook-secret" not in str(excinfo.value)
 
 
+def test_discord_replaces_a_deleted_webhook(secrets):
+    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "leaked"}))
+    http = FakeHttp([(404, {"code": 10015, "message": "Unknown Webhook"}), (200, []),
+                     (200, {"id": "10", "token": "fresh"}), (200, {"id": "702"})])
+    assert _discord(http).post("700", Out(author="lead", text="x")) == ["702"]
+    assert "/webhooks/10/fresh?" in http.calls[-1]["url"]
+    assert json.loads((secrets / "discord-webhook-555.json").read_text())["token"] == "fresh"
+
+
 def test_discord_reads_replies_in_order(secrets):
     page = [
         {"id": "905", "type": 0, "author": {"id": "42"}, "content": "approve land r1127-ab12"},
@@ -183,3 +198,52 @@ def test_discord_rate_limit_uses_retry_after(secrets):
     with pytest.raises(ConnectorError) as excinfo:
         _discord(http).fetch("700", "800")
     assert excinfo.value.retryable and excinfo.value.retry_after == 1.5
+
+
+def test_discord_rate_limit_and_outage_errors_hide_the_webhook_token(secrets):
+    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "hook-secret"}))
+    http = FakeHttp([(429, {"retry_after": 1}), (503, {})])
+    for _ in range(2):
+        with pytest.raises(ConnectorError) as excinfo:
+            _discord(http).post("700", Out(author="lead", text="x"))
+        assert excinfo.value.retryable and "hook-secret" not in str(excinfo.value)
+        assert "/webhooks/9/***" in str(excinfo.value)
+
+
+def test_discord_status_change_unarchives_a_quiet_post(secrets):
+    forum = {"type": 15, "available_tags": [{"id": "1", "name": "epic"}, {"id": "3", "name": "merged"}]}
+    http = FakeHttp([(200, forum), (400, {"code": 50083, "message": "Thread is archived"}), (200, {})])
+    _discord(http).set_status("700", "E1 · Export", "", ["epic", "merged"])
+    assert http.calls[-1]["method"] == "PATCH"
+    assert http.calls[-1]["body"] == {"applied_tags": ["1", "3"], "archived": False}
+
+
+def test_slack_reads_replies_sent_to_the_channel_too_or_with_a_file():
+    page = {"ok": True, "messages": [
+        {"ts": "100.2", "user": "U0OWNER1", "subtype": "thread_broadcast", "text": "approve land r1127-ab12"},
+        {"ts": "100.3", "user": "U0OWNER1", "subtype": "file_share", "text": "see the mockup"},
+        {"ts": "100.4", "user": "U0OTHER1", "subtype": "channel_join", "text": "joined"},
+        {"ts": "100.5", "subtype": "message_changed", "text": ""},
+    ]}
+    messages, cursor = _slack(FakeHttp([(200, page)])).fetch("100.1", None)
+    assert [m.text for m in messages] == ["approve land r1127-ab12", "see the mockup"] and cursor == "100.5"
+
+
+def test_http_never_follows_redirects_and_survives_broken_responses(monkeypatch):
+    import http.client
+    import urllib.error
+
+    class Opener:
+        def __init__(self, error):
+            self.error = error
+
+        def open(self, request, timeout):
+            raise self.error
+
+    redirect = urllib.error.HTTPError("https://slack.com/api/x", 302, "Found", {"Location": "http://evil/"}, None)
+    for error in (redirect, http.client.IncompleteRead(b"partial")):
+        monkeypatch.setattr(connector_mod, "_OPENER", Opener(error))
+        with pytest.raises(ConnectorError) as excinfo:
+            connector_mod.urllib_http("GET", "https://slack.com/api/x", {"Authorization": "Bearer xoxb-t"}, None)
+        assert excinfo.value.retryable and "xoxb-t" not in str(excinfo.value)
+    assert connector_mod._NoRedirect().redirect_request(None, None, 302, "", {}, "http://evil/") is None

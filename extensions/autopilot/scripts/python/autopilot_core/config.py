@@ -261,6 +261,11 @@ def _validate(config: dict[str, Any], path: Path) -> None:
     for provider, keys in (("slack", ("channel_id", "owner_id", "token_env")),
                            ("discord", ("forum_channel_id", "owner_id", "token_env"))):
         section = chat.get(provider)
+        if isinstance(section, dict):
+            for k in keys:
+                value = section.get(k)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    section[k] = str(value)  # an unquoted Discord ID is still an ID
         if not isinstance(section, dict) or not all(isinstance(section.get(k, ""), str) for k in keys):
             raise ConfigError(f"{path}: chat.{provider} must map {', '.join(keys)} to strings")
         if any(str(v).startswith(("xoxb-", "xoxp-")) or len(str(v)) > 60 for v in section.values()):

@@ -539,15 +539,9 @@ def decide(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
         "blocking": len(blocking),
         "findings": len(review.get("findings", [])),
     }
-    if blocking:
-        listed = "\n".join(f"• ({f['severity']}) {f['summary']}" + (f" [{f['file']}]" if isinstance(f.get("file"), str) and f["file"] else "")
-                            for f in blocking[:10])
-        _say(project_root, state, "reviewer", f"Review of iteration {iteration}: {len(blocking)} blocking finding(s), "
-             f"sent back as fix tasks.\n{listed}", "review", iteration=iteration)
-    else:
+    if not blocking:
         _say(project_root, state, "reviewer", f"Review of iteration {iteration}: passed. {review.get('summary', '')}".strip(),
              "review", iteration=iteration)
-    if not blocking:
         if review["verdict"] == "fail":
             entry["review"]["note"] = "declared fail without blocker/major findings; treated as pass"
         _finish(state, "passed", f"gate and independent review passed on iteration {iteration}")
@@ -566,6 +560,12 @@ def decide(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
                 fix = f" Fix: {finding['fix']}" if isinstance(finding.get("fix"), str) and finding["fix"] else ""
                 items.append(f"Review {finding.get('id', '')} ({finding['severity']}){ref}{where}: {finding['summary']}.{fix}")
             entry["appended_tasks"] = _append_remediation(feature_dir, iteration, "review", items)
+        listed = "\n".join(f"• ({f['severity']}) {f['summary']}" + (f" [{f['file']}]" if isinstance(f.get("file"), str) and f["file"] else "")
+                            for f in blocking[:10])
+        outcome = (f"pipe {state['status']}: {state['reason']}" if state["status"] in TERMINAL
+                   else "sent back as fix tasks")
+        _say(project_root, state, "reviewer", f"Review of iteration {iteration}: {len(blocking)} blocking finding(s), "
+             f"{outcome}.\n{listed}", "review", iteration=iteration)
     save_pipe(project_root, feature_dir, state)
     return {"finished": state["status"] in LOOP_END, "status": state["status"], "reason": state["reason"]}
 

@@ -4,7 +4,7 @@ description: "Connect the autopilot team to Slack or Discord (one at a time), sw
 
 # Autopilot Team Chat
 
-Connect the autopilot team to one chat app so the product owner can follow every epic's thread and reply there: approve the plan and the final merge, answer product questions, stop the run, or leave notes the developers will follow. The team's conversation always lives in the repository journal (`.specify/autopilot/threads/`); the chat app is a window onto it. Exactly one app is connected at a time.
+Connect the autopilot team to one chat app so the product owner can follow every epic's thread and reply there: approve the plan and the final merge, answer product questions, stop the run, or leave notes the developers will follow. The team's conversation always lives in the local journal (`.specify/autopilot/threads/`, never committed); the chat app is a window onto it. Exactly one app is connected at a time.
 
 ## User Input
 
@@ -37,8 +37,8 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
 1. Guide the user through creating the app:
    - At <https://api.slack.com/apps>, choose **Create New App**, then **From an app manifest**, and paste `.specify/extensions/autopilot/chat/slack-app-manifest.yml`.
    - Click **Install to Workspace** and copy the **Bot User OAuth Token** (`xoxb-…`).
-   - Store the token themselves, in a terminal of their own, without pasting it here. Suggest: `mkdir -p ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/slack-token)`.
-   - Create or pick one channel for this project. A public channel keeps Slack's export possible. Invite the bot with `/invite @spec-kit autopilot`.
+   - Store the token themselves, in a terminal of their own, without pasting it here. Suggest: `mkdir -p -m 700 ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/slack-token)`.
+   - Create or pick one channel for this project. A private channel keeps the team's conversation (questions, review findings, failure reasons) to its members; a public one is readable by the whole workspace, but keeps Slack's export possible. Invite the bot with `/invite @spec-kit autopilot`.
 2. Ask for two IDs:
    - the **channel ID**: channel name → About → at the bottom, like `C0123ABCD`;
    - the user's **member ID**: their profile → ⋮ → Copy member ID, like `U0123ABCD`.
@@ -57,15 +57,15 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
 
 1. Guide the user through creating the bot:
    - At <https://discord.com/developers/applications>, create a **New Application**. Under **Bot**, use **Reset Token** and copy the token. On the same page, switch on **Message Content Intent**.
-   - Store the token themselves, in a terminal of their own: `mkdir -p ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/discord-token)`.
-   - In **OAuth2 → URL Generator**, choose scope `bot` and these permissions:
-     - View Channels, Send Messages, Send Messages in Threads, Read Message History, Add Reactions;
+   - Store the token themselves, in a terminal of their own: `mkdir -p -m 700 ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/discord-token)`.
+   - In **OAuth2 → URL Generator**, choose scope `bot` and only View Channels. Open the URL and add the bot to their server. Permissions chosen there apply to the whole server, so grant the rest on the forum alone.
+   - Create a **Forum** channel for this project. In its **Edit Channel → Permissions**, add the bot and allow:
+     - View Channel, Send Messages in Posts, Read Message History, Add Reactions;
      - Manage Threads, for the status tags;
      - Manage Webhooks, for the speaker names;
-     - Manage Channels, needed only once to create the forum tags.
+     - Manage Channels, needed only once to create the forum tags. Remove it again after the check below passes.
      
-     Open the URL and add the bot to their server.
-   - Create a **Forum** channel for this project.
+     A leaked token then reaches this forum only.
 2. Ask for two IDs. Turn on Developer Mode (User Settings → Advanced) first, then right-click to copy:
    - the **forum channel ID**;
    - the user's **own user ID**.
@@ -86,7 +86,7 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
 After connecting, run `AP chat status`. If the health shows that replay confirmation is needed, the journal already holds conversations this app has never seen: an earlier run, or the app used before a switch.
 
 - Ask the user whether to post that history into the new app. Replayed messages are marked with their original time.
-- On yes, run `AP chat replay --confirm`. On no, tell them the history stays in the repository journal, and the agents still read it.
+- On yes, run `AP chat replay --confirm`. On no, tell them the history stays in the local journal, and the agents still read it.
 
 Then run `AP chat bridge --detach`. The bridge also starts by itself whenever a plan is checked or the drive starts. When switching apps, the old app keeps its threads untouched; nothing is deleted.
 
