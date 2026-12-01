@@ -1,8 +1,13 @@
 # Slack app manifest for the spec-kit autopilot's team chat.
 # https://api.slack.com/apps -> Create New App -> From an app manifest -> paste this.
-# Then: Install to Workspace, copy the Bot User OAuth Token (xoxb-...) into
-# ~/.config/specify/autopilot/slack-token (mode 600) or $SLACK_BOT_TOKEN, and
-# invite the bot to the project's channel (/invite @spec-kit autopilot).
+# Then: Install to Workspace, store the Bot User OAuth Token (xoxb-...) in
+# OpenBao, ~/.config/specify/autopilot/slack-token (mode 600) or $SLACK_BOT_TOKEN,
+# and invite the bot to the project's channel (/invite @spec-kit autopilot).
+#
+# Scopes are for a private channel (recommended): reading a private channel's
+# replies needs only groups:history. For a public channel, add channels:history.
+# token_rotation_enabled stays false: the bridge does not refresh Slack tokens
+# (rotate by replacing the token; see the OpenBao section of the docs).
 display_information:
   name: spec-kit autopilot
   description: Mirrors the autopilot team's threads and takes the product owner's replies.
@@ -15,7 +20,6 @@ oauth_config:
     bot:
       - chat:write
       - chat:write.customize
-      - channels:history
       - groups:history
       - reactions:write
 settings:

@@ -169,7 +169,80 @@ The team's conversation can be followed and steered from one chat app. Each run 
 | Hidden metadata | Slack message metadata on every message | none (the journal holds it) |
 | Commands outside a thread | yes, top-level messages go to the run thread | no, reply in a post |
 
-Secrets never go in the config. The bot token is read from the environment variable named by `chat.<app>.token_env`, or from `~/.config/specify/autopilot/<app>-token` (mode 600; a file other users can read is refused). The autopilot removes the variable from every process it starts (agents, checks, test runs), so only the bridge holds the token. Either way, anything running as your user can read the file or your shell's environment: give the bot no more permissions than listed here. Discord's speaker webhook is stored next to it. Put the IDs (`channel_id` / `forum_channel_id`, `owner_id`) in `local-config.yml`. Slack's free plan works: the journal keeps what Slack hides after 90 days. `autopilot.py chat status` (also part of `status`) reports the bridge, pending messages and the last error.
+Secrets never go in the config. The bot token comes from one of these sources, in this order:
+
+1. **OpenBao**, when `chat.<app>.openbao_path` is set (see below). It is then the only source: if OpenBao fails, the bridge reports the error and does not fall back.
+2. The environment variable named by `chat.<app>.token_env`.
+3. `~/.config/specify/autopilot/<app>-token` (mode 600; a file other users can read, a link or another user's file is refused).
+
+The autopilot removes the variable from every process it starts (agents, checks, test runs), so only the bridge holds the token. Either way, anything running as your user can read the file or your shell's environment: give the bot no more permissions than listed here. Discord's speaker webhook is stored next to it. Put the IDs (`channel_id` / `forum_channel_id`, `owner_id`) in `local-config.yml`. Slack's free plan works: the journal keeps what Slack hides after 90 days. `autopilot.py chat status` (also part of `status`) reports the bridge, pending messages and the last error.
+
+### The bot token in OpenBao
+
+The bridge can read the token from an [OpenBao](https://openbao.org) KV v2 secret, logging in with its own AppRole. No plaintext token file is needed. Each time it needs the token (at start, and once more if the chat app rejects it, for example after you rotate it), the bridge logs in, reads the secret and revokes its login token straight away. The bot token is kept only in the bridge's memory. The commands below use the `bao` CLI as an OpenBao admin, in your own terminal, never in an agent chat. No secret appears in a command line, so none lands in the shell history or the process list.
+
+1. A policy that can read only this one secret:
+
+   ```bash
+   bao policy write spec-kit-autopilot - <<'EOF'
+   path "secret/data/spec-kit/autopilot/*" { capabilities = ["read"] }
+   # Lets the bridge revoke its own login token. Already in the "default" policy;
+   # needed here if the role sets token_no_default_policy.
+   path "auth/token/revoke-self" { capabilities = ["update"] }
+   EOF
+   ```
+
+2. An AppRole just for the bridge. Never reuse a project's own AppRole: its login is often in the project's `.env`, where agents and tests can read it.
+
+   ```bash
+   bao auth enable approle   # once per OpenBao
+   bao write auth/approle/role/spec-kit-autopilot \
+       token_policies=spec-kit-autopilot token_ttl=60s token_max_ttl=120s token_num_uses=3 \
+       secret_id_num_uses=0 secret_id_ttl=0
+   ```
+
+   - `secret_id_num_uses=0`: the bridge logs in again on every start, so a limited count would lock it out after that many starts.
+   - `secret_id_ttl=0`: the secret ID never expires. If you prefer an expiry (for example `2160h`), rotate the secret ID before it ends.
+   - Optional: `secret_id_bound_cidrs=127.0.0.1/32` limits logins to this machine. Leave it out if OpenBao runs in a container: there it sees the container network's address, not 127.0.0.1, and every login fails.
+
+3. Store the bot token (typed at a hidden prompt and sent through stdin):
+
+   ```bash
+   (read -rs -p 'bot token: ' t && printf '%s' "$t" | bao kv put -mount=secret spec-kit/autopilot/slack token=-)
+   ```
+
+4. Save the bridge's login in its private file:
+
+   ```bash
+   mkdir -p ~/.config/specify/autopilot && chmod 700 ~/.config/specify/autopilot
+   (umask 077
+    role=$(bao read -field=role_id auth/approle/role/spec-kit-autopilot/role-id)
+    secret=$(bao write -f -field=secret_id auth/approle/role/spec-kit-autopilot/secret-id)
+    printf '{"role_id":"%s","secret_id":"%s"}\n' "$role" "$secret" > ~/.config/specify/autopilot/openbao-approle.json)
+   ```
+
+   The bridge reads this login only from this file, never from the environment. It therefore never clashes with a project's own `BAO_ROLE_ID`, `BAO_SECRET_ID` or `BAO_TOKEN`, and it never uses `~/.vault-token`.
+
+5. Point the config at it in `local-config.yml`. These are references only; a token, secret ID or unknown key there is rejected:
+
+   ```yaml
+   chat:
+     slack:
+       openbao_path: spec-kit/autopilot/slack   # openbao_field defaults to token
+     openbao:
+       address: http://127.0.0.1:8200   # https:// for any other host; plain http only to 127.0.0.1
+       # mount: secret, approle_mount: approle, namespace: "", ca_cert: /path/to/private-ca.pem
+   ```
+
+6. Run `autopilot.py chat check`. It reports `token_source` (where the token came from, never its value). Then delete any old token file (`~/.config/specify/autopilot/slack-token`) and unset the `token_env` variable.
+
+**Rotating.**
+- *The bot token:* write the new one as in step 3. A running bridge picks it up when the chat app rejects the old one: it reads OpenBao again, once per rejection. If the token is rejected again right after that, it stops and reports the error.
+- *The secret ID:* write a new one as in step 4. Then remove the old one by its accessor; `bao list auth/approle/role/spec-kit-autopilot/secret-id` lists the accessors.
+
+**Outages.** If OpenBao is sealed or unreachable when the bridge starts, the bridge waits with backoff (5 s up to 5 min) and reports `retrying` in `chat status`. A wrong login or policy stops it straight away with the reason.
+
+**Limits.** OpenBao keeps the token out of files and environments, not out of reach. Anything running as your OS user, including the agents, can read `openbao-approle.json` and log in as the bridge. Only running the bridge as a separate OS user would isolate it. Keep the bot's permissions minimal and revoke a token that may have leaked. If revoking the login token fails, the bridge still uses the token it read and reports the problem as `token_warning`; the login token then expires within its `token_ttl`.
 
 ## Headless and CI
 

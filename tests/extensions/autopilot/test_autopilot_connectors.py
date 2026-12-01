@@ -125,6 +125,14 @@ def secrets(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _store(folder, name, text):
+    """A secret file as the user creates it: private (mode 600)."""
+    path = folder / name
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
 def _discord(http):
     return DiscordConnector({"forum_channel_id": "555", "owner_id": "42"}, "bot-token", http)
 
@@ -140,7 +148,7 @@ def test_discord_creates_the_webhook_once_and_keeps_it_private(secrets):
 
 
 def test_discord_posts_are_forum_threads_with_speakers_and_tags(secrets):
-    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "t"}))
+    _store(secrets, "discord-webhook-555.json", json.dumps({"id": "9", "token": "t"}))
     forum = {"type": 15, "available_tags": [{"id": "1", "name": "epic"}, {"id": "2", "name": "running"}]}
     http = FakeHttp([(200, forum), (200, {"id": "700", "channel_id": "700"}), (200, {"id": "701"}), (200, {"id": "702"})])
     discord = _discord(http)
@@ -157,14 +165,14 @@ def test_discord_posts_are_forum_threads_with_speakers_and_tags(secrets):
 
 
 def test_discord_unarchives_a_quiet_post_before_writing(secrets):
-    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "t"}))
+    _store(secrets, "discord-webhook-555.json", json.dumps({"id": "9", "token": "t"}))
     http = FakeHttp([(400, {"code": 50083, "message": "Thread is archived"}), (200, {}), (200, {"id": "702"})])
     assert _discord(http).post("700", Out(author="lead", text="still here")) == ["702"]
     assert http.calls[1]["method"] == "PATCH" and http.calls[1]["body"] == {"archived": False}
 
 
 def test_discord_errors_never_reveal_the_webhook_token(secrets):
-    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "hook-secret"}))
+    _store(secrets, "discord-webhook-555.json", json.dumps({"id": "9", "token": "hook-secret"}))
     http = FakeHttp([(401, {"code": 0, "message": "401: Unauthorized"})])
     with pytest.raises(ConnectorError) as excinfo:
         _discord(http).post("700", Out(author="lead", text="x"))
@@ -172,7 +180,7 @@ def test_discord_errors_never_reveal_the_webhook_token(secrets):
 
 
 def test_discord_replaces_a_deleted_webhook(secrets):
-    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "leaked"}))
+    _store(secrets, "discord-webhook-555.json", json.dumps({"id": "9", "token": "leaked"}))
     http = FakeHttp([(404, {"code": 10015, "message": "Unknown Webhook"}), (200, []),
                      (200, {"id": "10", "token": "fresh"}), (200, {"id": "702"})])
     assert _discord(http).post("700", Out(author="lead", text="x")) == ["702"]
@@ -201,7 +209,7 @@ def test_discord_rate_limit_uses_retry_after(secrets):
 
 
 def test_discord_rate_limit_and_outage_errors_hide_the_webhook_token(secrets):
-    (secrets / "discord-webhook-555.json").write_text(json.dumps({"id": "9", "token": "hook-secret"}))
+    _store(secrets, "discord-webhook-555.json", json.dumps({"id": "9", "token": "hook-secret"}))
     http = FakeHttp([(429, {"retry_after": 1}), (503, {})])
     for _ in range(2):
         with pytest.raises(ConnectorError) as excinfo:
@@ -247,3 +255,186 @@ def test_http_never_follows_redirects_and_survives_broken_responses(monkeypatch)
             connector_mod.urllib_http("GET", "https://slack.com/api/x", {"Authorization": "Bearer xoxb-t"}, None)
         assert excinfo.value.retryable and "xoxb-t" not in str(excinfo.value)
     assert connector_mod._NoRedirect().redirect_request(None, None, 302, "", {}, "http://evil/") is None
+
+
+
+# ── OpenBao ──────────────────────────────────────────────────────────────────
+# Every secret below is an obviously fake value.
+
+FAKE_ROLE_ID = "fake-role-id-for-tests"
+FAKE_SECRET_ID = "fake-secret-id-for-tests"
+FAKE_BAO_TOKEN = "hvs.FAKEclientTOKENforTESTS"
+FAKE_BOT_TOKEN = "xoxb-fake-bot-token-from-openbao"
+
+
+def _bao_chat(**openbao):
+    return {
+        "provider": "slack",
+        "slack": {"channel_id": "C0TEAM01", "owner_id": "U0OWNER1", "token_env": "TEST_SLACK_TOKEN",
+                  "openbao_path": "spec-kit/autopilot/slack", "openbao_field": "token"},
+        "openbao": {"address": "http://127.0.0.1:8200", "mount": "secret", "approle_mount": "approle",
+                    "namespace": "", "ca_cert": "", **openbao},
+    }
+
+
+@pytest.fixture
+def approle(secrets):
+    return _store(secrets, "openbao-approle.json",
+                  json.dumps({"role_id": FAKE_ROLE_ID, "secret_id": FAKE_SECRET_ID}))
+
+
+def _bao_ok(revoke=(204, {})):
+    return FakeHttp([(200, {"auth": {"client_token": FAKE_BAO_TOKEN, "lease_duration": 60}}),
+                     (200, {"data": {"data": {"token": FAKE_BOT_TOKEN}, "metadata": {"version": 3}}}),
+                     revoke])
+
+
+def _no_secret_in(text):
+    for secret in (FAKE_SECRET_ID, FAKE_ROLE_ID, FAKE_BAO_TOKEN, FAKE_BOT_TOKEN, "xoxb-env-must-not-be-used"):
+        assert secret not in text
+
+
+def test_openbao_login_read_revoke(approle, monkeypatch):
+    from autopilot_core import openbao
+
+    monkeypatch.setenv("TEST_SLACK_TOKEN", "xoxb-env-must-not-be-used")  # OpenBao wins when configured
+    http = _bao_ok()
+    token, warning = connector_mod.resolve_token("slack", _bao_chat(), http)
+    assert token == FAKE_BOT_TOKEN and warning == ""
+    login, read, revoke = http.calls
+    assert login["method"] == "POST" and login["url"] == "http://127.0.0.1:8200/v1/auth/approle/login"
+    assert login["body"] == {"role_id": FAKE_ROLE_ID, "secret_id": FAKE_SECRET_ID}
+    assert "X-Vault-Token" not in login["headers"]
+    assert read["method"] == "GET" and read["url"] == "http://127.0.0.1:8200/v1/secret/data/spec-kit/autopilot/slack"
+    assert read["headers"]["X-Vault-Token"] == FAKE_BAO_TOKEN
+    assert revoke["url"].endswith("/v1/auth/token/revoke-self") and revoke["headers"]["X-Vault-Token"] == FAKE_BAO_TOKEN
+    source = connector_mod.token_source("slack", _bao_chat())
+    assert source == "openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack#token"
+    assert openbao.LOGIN_FILE == "openbao-approle.json"
+
+
+def test_openbao_failure_is_an_error_without_fallback_or_secrets(approle, secrets, monkeypatch):
+    monkeypatch.setenv("TEST_SLACK_TOKEN", "xoxb-env-must-not-be-used")
+    _store(secrets, "slack-token", "xoxb-env-must-not-be-used")
+    cases = [
+        ([(400, {"errors": ["invalid role or secret ID"]})], "role_id and secret_id"),
+        ([(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}),
+          (403, {"errors": [f"permission denied for {FAKE_BAO_TOKEN}"]}), (204, {})], "policy"),
+        ([(307, {})], "HTTP 307"),
+        ([(503, {"errors": ["Vault is sealed"]})], "sealed"),
+    ]
+    for responses, hint in cases:
+        http = FakeHttp(responses)
+        with pytest.raises(ConnectorError) as excinfo:
+            connector_mod.resolve_token("slack", _bao_chat(), http)
+        assert hint in str(excinfo.value)
+        _no_secret_in(str(excinfo.value))
+        assert not http.responses  # a failed read still revoked the login token
+    assert excinfo.value.retryable and not excinfo.value.fatal  # sealed: try again later
+
+
+def test_a_failed_revoke_keeps_the_token_and_warns(approle):
+    http = _bao_ok(revoke=(403, {"errors": ["permission denied"]}))
+    token, warning = connector_mod.resolve_token("slack", _bao_chat(), http)
+    assert token == FAKE_BOT_TOKEN and "revoke" in warning and "revoke-self" in warning
+    _no_secret_in(warning)
+
+
+def test_a_missing_field_names_the_path_not_the_values(approle):
+    http = FakeHttp([(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}),
+                     (200, {"data": {"data": {"bot": FAKE_BOT_TOKEN}}}), (204, {})])
+    with pytest.raises(ConnectorError) as excinfo:
+        connector_mod.resolve_token("slack", _bao_chat(), http)
+    assert excinfo.value.fatal and "no string field 'token'" in str(excinfo.value)
+    _no_secret_in(str(excinfo.value))
+
+
+@pytest.mark.parametrize("address, problem", [
+    ("http://10.0.0.5:8200", "plain http"),
+    ("http://bao.example:8200", "plain http"),
+    ("ftp://127.0.0.1", "https://"),
+    ("https://user:pw@bao.example", "scheme://host:port"),
+    ("https://bao.example/v1/x", "scheme://host:port"),
+    ("", "empty"),
+])
+def test_openbao_addresses_must_be_safe(approle, address, problem):
+    with pytest.raises(ConnectorError) as excinfo:
+        connector_mod.resolve_token("slack", _bao_chat(address=address), FakeHttp([]))
+    assert problem in str(excinfo.value) and excinfo.value.fatal
+
+
+def test_openbao_paths_cannot_escape(approle):
+    for chat in (_bao_chat(mount="../sys"), _bao_chat(approle_mount="a b")):
+        with pytest.raises(ConnectorError):
+            connector_mod.resolve_token("slack", chat, FakeHttp([]))
+    chat = _bao_chat()
+    chat["slack"]["openbao_path"] = "spec-kit/../../sys/raw"
+    with pytest.raises(ConnectorError, match="openbao_path"):
+        connector_mod.resolve_token("slack", chat, FakeHttp([]))
+    https = FakeHttp(_bao_ok().responses)
+    assert connector_mod.resolve_token("slack", _bao_chat(address="https://bao.internal:8200/"), https)[0]
+    assert https.calls[0]["url"] == "https://bao.internal:8200/v1/auth/approle/login"
+
+
+def test_the_approle_file_must_be_private_and_is_never_echoed(secrets):
+    with pytest.raises(ConnectorError, match="no OpenBao AppRole login"):
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    path = _store(secrets, "openbao-approle.json", f"role {FAKE_ROLE_ID} secret {FAKE_SECRET_ID}")  # not JSON
+    with pytest.raises(ConnectorError) as excinfo:
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    assert "role_id and secret_id" in str(excinfo.value)
+    _no_secret_in(str(excinfo.value))
+    path.write_text(json.dumps({"role_id": FAKE_ROLE_ID, "secret_id": FAKE_SECRET_ID}), encoding="utf-8")
+    path.chmod(0o640)
+    with pytest.raises(ConnectorError, match="chmod 600"):
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    path.chmod(0o600)
+    elsewhere = secrets / "elsewhere.json"
+    path.rename(elsewhere)
+    path.symlink_to(elsewhere)  # a planted link is never followed
+    with pytest.raises(ConnectorError, match="symbolic link"):
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    path.unlink()
+    elsewhere.rename(path)
+    path.chmod(0o000)
+    with pytest.raises(ConnectorError) as excinfo:  # unreadable: the real reason, not "a link"
+        connector_mod.resolve_token("slack", _bao_chat(), FakeHttp([]))
+    assert "symbolic link" not in str(excinfo.value)
+    path.chmod(0o600)
+
+
+def test_make_connector_uses_openbao_and_reports_the_revoke_warning(approle):
+    config = {"chat": _bao_chat()}
+    slack = connector_mod.make_connector(config, http=FakeHttp([]), bao_http=_bao_ok(revoke=(500, {})))
+    assert slack.token == FAKE_BOT_TOKEN and "revoke" in slack.token_warning
+
+
+def test_a_bad_ca_bundle_is_reported(tmp_path):
+    with pytest.raises(ConnectorError, match="not a file"):
+        connector_mod.make_http(str(tmp_path / "missing.pem"))
+    (tmp_path / "bad.pem").write_text("not a certificate", encoding="utf-8")
+    with pytest.raises(ConnectorError, match="cannot load"):
+        connector_mod.make_http(str(tmp_path / "bad.pem"))
+
+
+def test_odd_openbao_responses_are_clean_errors(approle):
+    for responses in (
+        [(200, {"auth": []})],
+        [(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}), (200, {"data": "not a mapping"}), (204, {})],
+        [(200, {"auth": {"client_token": FAKE_BAO_TOKEN}}), (200, {"data": {"token": FAKE_BOT_TOKEN}}), (204, {})],
+    ):
+        with pytest.raises(ConnectorError) as excinfo:
+            connector_mod.resolve_token("slack", _bao_chat(), FakeHttp(responses))
+        _no_secret_in(str(excinfo.value))
+
+
+def test_the_token_source_matches_what_is_read():
+    chat = _bao_chat(mount="")
+    assert connector_mod.token_source("slack", chat) == "openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack#token"
+
+
+def test_only_a_rejected_token_counts_as_an_auth_error():
+    for error, auth in (("invalid_auth", True), ("token_revoked", True), ("missing_scope", False)):
+        with pytest.raises(ConnectorError) as excinfo:
+            _slack(FakeHttp([(200, {"ok": False, "error": error})])).post("1.0", Out(author="lead", text="hi"))
+        assert excinfo.value.auth is auth and excinfo.value.fatal

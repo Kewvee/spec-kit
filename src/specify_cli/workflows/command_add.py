@@ -30,6 +30,17 @@ def _workflow_package_has_companions(package_dir: cli.Path) -> bool:
     return any(path.name != "workflow.yml" for path in package_dir.iterdir())
 
 
+def _catalog_lists(project_root: cli.Path, workflow_id: str) -> bool | None:
+    """Whether an active catalog lists ``workflow_id``; None when the catalogs cannot be read."""
+    from .catalog import WorkflowCatalog, WorkflowCatalogError
+
+    try:
+        details = WorkflowCatalog(project_root).get_workflow_version_details(workflow_id)
+    except (WorkflowCatalogError, OSError):
+        return None
+    return details is not None
+
+
 def _prepare_workflow_add(
     project_root: cli.Path, source: str, *, dev: bool, from_url: str | None,
     version: str | None, selected_catalog: bool = False,
@@ -539,6 +550,32 @@ def workflow_add(
                 )
             else:
                 _validate_and_install_local(wf_file, str(source_path))
+            return
+
+    # A workflow bundled with this Spec Kit (core_pack) that no catalog lists,
+    # such as a fork's own workflows, installs from the bundled copy instead of
+    # failing with "not found in catalog". A listed ID still installs from the
+    # catalog, and an explicit --version always does.
+    if version is None:
+        from .._assets import _locate_bundled_workflow
+
+        bundled = _locate_bundled_workflow(source)
+        # Only a definite "not listed": when the catalog cannot be read, the catalog
+        # path below reports the real error instead of quietly installing the bundle.
+        if bundled is not None and _catalog_lists(project_root, source) is False:
+            cli.console.print(
+                f"Workflow '{cli._escape_markup(source)}' is not in the catalog; "
+                "installing the copy bundled with Spec Kit."
+            )
+            if _workflow_package_has_companions(bundled):
+                cli._install_workflow_package(
+                    project_root, workflows_dir, bundled, str(bundled),
+                    expected_id=source,
+                )
+            else:
+                _validate_and_install_local(
+                    bundled / "workflow.yml", str(bundled), expected_id=source
+                )
             return
 
     # Try from catalog

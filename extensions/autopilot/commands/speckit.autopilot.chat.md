@@ -37,8 +37,8 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
 1. Guide the user through creating the app:
    - At <https://api.slack.com/apps>, choose **Create New App**, then **From an app manifest**, and paste `.specify/extensions/autopilot/chat/slack-app-manifest.yml`.
    - Click **Install to Workspace** and copy the **Bot User OAuth Token** (`xoxb-…`).
-   - Store the token themselves, in a terminal of their own, without pasting it here. Suggest: `mkdir -p -m 700 ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/slack-token)`.
-   - Create or pick one channel for this project. A private channel keeps the team's conversation (questions, review findings, failure reasons) to its members; a public one is readable by the whole workspace, but keeps Slack's export possible. Invite the bot with `/invite @spec-kit autopilot`.
+   - Store the token themselves, in a terminal of their own, without pasting it here. See **Where the token lives** below.
+   - Create or pick one channel for this project. A private channel keeps the team's conversation (questions, review findings, failure reasons) to its members; a public one is readable by the whole workspace, but keeps Slack's export possible, and needs `channels:history` added to the manifest's scopes. Invite the bot with `/invite @spec-kit autopilot`.
 2. Ask for two IDs:
    - the **channel ID**: channel name → About → at the bottom, like `C0123ABCD`;
    - the user's **member ID**: their profile → ⋮ → Copy member ID, like `U0123ABCD`.
@@ -57,7 +57,7 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
 
 1. Guide the user through creating the bot:
    - At <https://discord.com/developers/applications>, create a **New Application**. Under **Bot**, use **Reset Token** and copy the token. On the same page, switch on **Message Content Intent**.
-   - Store the token themselves, in a terminal of their own: `mkdir -p -m 700 ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/discord-token)`.
+   - Store the token themselves, in a terminal of their own. See **Where the token lives** below.
    - In **OAuth2 → URL Generator**, choose scope `bot` and only View Channels. Open the URL and add the bot to their server. Permissions chosen there apply to the whole server, so grant the rest on the forum alone.
    - Create a **Forum** channel for this project. In its **Edit Channel → Permissions**, add the bot and allow:
      - View Channel, Send Messages in Posts, Read Message History, Add Reactions;
@@ -80,6 +80,24 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
    Quote the IDs.
 4. Run `AP chat check --hello`. It also creates the status tags and the speaker webhook (stored in `~/.config/specify/autopilot/`, never in the repo). Fix and repeat until it passes.
 5. Finish with **Switching and history** below.
+
+## Where the token lives
+
+Ask the user which they prefer. The user does every step in a terminal of their own; never run commands that handle the token or the AppRole login yourself.
+
+- **OpenBao** (recommended when they run one): the bridge logs in with its own AppRole and reads the token from a KV v2 secret. The full setup is in `docs/reference/agentic-autopilot.md`, section *The bot token in OpenBao*. It covers the policy, the AppRole, storing the token through stdin, and the login file `~/.config/specify/autopilot/openbao-approle.json`. Then add to `local-config.yml`, with only references, never a secret:
+  ```yaml
+  chat:
+    <provider>:
+      openbao_path: spec-kit/autopilot/<provider>
+    openbao:
+      address: http://127.0.0.1:8200
+  ```
+  With `openbao_path` set, OpenBao is the only source. `AP chat check` shows `token_source`. Afterwards, the old token file can be deleted.
+- **A private file:** `mkdir -p -m 700 ~/.config/specify/autopilot && (umask 077; read -rs -p 'token: ' t && printf '%s\n' "$t" > ~/.config/specify/autopilot/<provider>-token)`.
+- **An environment variable** named by `chat.<provider>.token_env`. It is visible to whatever shell starts the bridge, so prefer the other two.
+
+Either way, anything running as the user's OS account can reach the token. Say so if they ask how safe it is.
 
 ## Switching and history
 

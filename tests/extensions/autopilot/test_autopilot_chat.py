@@ -382,3 +382,148 @@ def test_the_bridge_exits_when_a_run_ends_with_nothing_merged(make_project, monk
     bridge.tick()  # connected; nothing left to deliver
     code, out = bridge_mod.serve(root, config, connector=FakeApp(), sleep=no_sleep)
     assert code == 0 and out["ok"] is True
+
+
+# ── OpenBao as the token source ──────────────────────────────────────────────
+
+
+def test_openbao_config_holds_references_only(tmp_path):
+    from autopilot_core import config as config_mod
+
+    path = tmp_path / "c.yml"
+    long_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-ca-bundle/" + "deeply/nested/" * 8 + "ca.pem"
+    path.write_text("chat:\n  provider: slack\n  slack:\n    openbao_path: " + "team/" * 15 + "slack\n"
+                    "  openbao:\n    address: https://bao.internal.example.com:8200\n"
+                    f"    ca_cert: {long_path}\n", encoding="utf-8")
+    loaded = config_mod.load_config(tmp_path, path)["chat"]  # long paths and addresses are fine
+    assert loaded["openbao"]["ca_cert"] == long_path and loaded["openbao"]["mount"] == "secret"
+    for bad, message in (
+        ("  openbao:\n    secret_id: fake-secret-id\n", "not a setting"),
+        ("  openbao:\n    address: hvs.FAKEtokenFORtests\n", "token"),
+        ("  slack:\n    openbao_field: 00000000-0000-0000-0000-000000000000\n", "token"),
+        ("  slack:\n    openbao_path: spec-kit/" + "0f" * 32 + "\n", "token"),  # a pasted 64-hex key
+        ("  slack:\n    token_env: " + "A" * 61 + "\n", "token"),
+    ):
+        path.write_text("chat:\n  provider: slack\n" + bad, encoding="utf-8")
+        with pytest.raises(ConfigError, match=message):
+            config_mod.load_config(tmp_path, path)
+
+
+def _with_openbao(root: Path) -> dict:
+    _enable_chat(root)
+    local = root / ".specify" / "extensions" / "autopilot" / "local-config.yml"
+    local.write_text("chat:\n  slack:\n    openbao_path: spec-kit/autopilot/slack\n"
+                     "  openbao:\n    address: http://127.0.0.1:8200\n", encoding="utf-8")
+    return load_config(root)
+
+
+def test_a_rejected_token_is_fetched_again_once_from_openbao(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _with_openbao(root)
+    rotated = FakeApp()
+    built = []
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: (built.append(1), rotated)[1])
+    first = FakeApp()
+    first.fail_next = ConnectorError("slack chat.postMessage: token_revoked", auth=True)
+    code, out = bridge_mod.serve(root, config, connector=first, once=True)
+    assert code == 0 and built == [1] and rotated.threads  # the new token delivered the plan
+    health = json.loads((root / ".specify/autopilot/chat/health.json").read_text())
+    assert health["token_source"].startswith("openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack")
+
+
+def test_the_openbao_refetch_happens_only_once(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _with_openbao(root)
+    built = []
+
+    def still_revoked(cfg):
+        built.append(1)
+        app = FakeApp()
+        app.fail_next = ConnectorError("slack chat.postMessage: token_revoked", auth=True)
+        return app
+
+    monkeypatch.setattr(bridge_mod, "make_connector", still_revoked)
+    first = FakeApp()
+    first.fail_next = ConnectorError("slack chat.postMessage: token_revoked", auth=True)
+    code, out = bridge_mod.serve(root, config, connector=first, sleep=lambda s: None)
+    assert code == 1 and built == [1] and "token_revoked" in out["error"]
+
+
+def test_without_openbao_a_rejected_token_stops_the_bridge(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _enable_chat(root)
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: pytest.fail("no re-fetch without OpenBao"))
+    app = FakeApp()
+    app.fail_next = ConnectorError("slack chat.postMessage: invalid_auth", fatal=True)
+    assert bridge_mod.serve(root, config, connector=app)[0] == 1
+
+
+def test_a_second_rotation_is_picked_up_too_but_not_twice_in_a_row(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    run = _plan(root)
+    config = _with_openbao(root)
+    app = FakeApp()  # the same chat app; each re-read brings the rotated token
+    app.fail_next = ConnectorError("slack chat.postMessage: token_revoked", auth=True)
+    reads = []
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: (reads.append(1), app)[1])
+
+    def between_ticks(_seconds):
+        if len(reads) == 1 and app.fail_next is None and "more news" not in str(app.threads):
+            chat.post(root, chat.run_thread(run), "autopilot", "more news")
+            app.fail_next = ConnectorError("slack chat.postMessage: invalid_auth", auth=True)  # rotated again
+        elif len(reads) == 2:
+            bridge_mod.stop_path(root).parent.mkdir(parents=True, exist_ok=True)
+            bridge_mod.stop_path(root).write_text("stop\n")
+
+    code, out = bridge_mod.serve(root, config, connector=app, sleep=between_ticks)
+    assert code == 0, out
+    assert len(reads) == 2  # each rotation recovered with exactly one re-read
+    _, thread = app.thread_by_title(f"Run {run}")
+    assert thread["messages"][-1].text == "more news"
+
+
+def test_other_fatal_errors_do_not_use_openbao(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _with_openbao(root)
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: pytest.fail("missing_scope is not a token problem"))
+    app = FakeApp()
+    app.fail_next = ConnectorError("slack chat.postMessage: missing_scope", fatal=True)
+    assert bridge_mod.serve(root, config, connector=app)[0] == 1
+
+
+def test_the_bridge_waits_out_an_openbao_outage(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = _with_openbao(root)
+    attempts, slept = [], []
+    app = FakeApp()
+
+    def sealed_then_ok(cfg):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise ConnectorError("openbao login: HTTP 503; OpenBao is sealed or unavailable", retryable=True)
+        return app
+
+    monkeypatch.setattr(bridge_mod, "make_connector", sealed_then_ok)
+    code, out = bridge_mod.serve(root, config, once=True, sleep=slept.append)
+    assert code == 0 and len(attempts) == 3 and app.threads
+    assert len(slept) == 5 + 10  # backoff: 5 s, then 10 s
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: (_ for _ in ()).throw(
+        ConnectorError("openbao login: HTTP 400 (invalid role or secret ID)", fatal=True)))
+    code, out = bridge_mod.serve(root, config, sleep=slept.append)
+    assert code == 1 and "400" in out["error"]  # a wrong login is not waited out
+    health = json.loads((root / ".specify/autopilot/chat/health.json").read_text())
+    assert health["ok"] is False and health["token_source"].startswith("openbao ")
+
+
+def test_chat_check_names_the_token_source_when_the_fetch_fails(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    config = _with_openbao(root)
+    monkeypatch.setattr(bridge_mod, "make_connector", lambda cfg: (_ for _ in ()).throw(
+        ConnectorError("openbao login: HTTP 400", fatal=True)))
+    code, out = bridge_mod.check(root, config)
+    assert code == 1 and out["token_source"] == "openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack#token"

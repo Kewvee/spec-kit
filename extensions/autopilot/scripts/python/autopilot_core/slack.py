@@ -2,8 +2,8 @@
 
 Web API over HTTPS with the standard library. Scopes (see
 ``slack-app-manifest.yml``): ``chat:write``, ``chat:write.customize`` (post as
-lead / dev-E1 / reviewer), ``channels:history`` (or ``groups:history`` for a
-private channel) and ``reactions:write``.
+lead / dev-E1 / reviewer), ``groups:history`` for a private channel
+(``channels:history`` for a public one) and ``reactions:write``.
 
 * A thread is a top-level header message (title + live status, edited in
   place) with the conversation as its replies.
@@ -27,6 +27,7 @@ from .connector import Caps, ConnectorError, Http, Inbound, Out, split_text
 API = "https://slack.com/api/"
 FATAL = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired", "missing_scope",
          "channel_not_found", "not_in_channel", "is_archived", "no_permission", "ekm_access_denied"}
+AUTH = {"invalid_auth", "not_authed", "token_revoked", "token_expired"}  # the token itself is bad
 ICONS = {"lead": ":compass:", "reviewer": ":mag:", "autopilot": ":robot_face:"}
 MAX_TEXT = 3500
 # Message subtypes that are still a person (or our bot) speaking: a reply also
@@ -78,7 +79,7 @@ class SlackConnector:
             error = str(data.get("error", f"HTTP {status}"))
             if error == "ratelimited":
                 raise ConnectorError(f"slack {method}: rate limited", retryable=True, retry_after=30.0)
-            raise ConnectorError(f"slack {method}: {error}", fatal=error in FATAL)
+            raise ConnectorError(f"slack {method}: {error}", fatal=error in FATAL, auth=error in AUTH)
         return data
 
     # ── connector interface ──────────────────────────────────────────────
