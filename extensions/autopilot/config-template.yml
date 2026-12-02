@@ -89,7 +89,8 @@ conductor:
   # (/speckit.autopilot.run). While it is open it answers the developers'
   # questions and decides what happens after a failed attempt. When it is
   # closed, the headless conductor answers and a fixed policy decides: retry
-  # an infrastructure failure, stop on a permission problem or a gate failure.
+  # an infrastructure failure, retry a timeout once, stop on a permission
+  # problem or a gate failure.
   # Minutes a developer waits for the open session's answer:
   answer_minutes: 10
   # Minutes a failed epic waits for the open session's decision:

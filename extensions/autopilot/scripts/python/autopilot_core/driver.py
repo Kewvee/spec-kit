@@ -42,6 +42,7 @@ from . import team
 from .config import ConfigError, configured_checks, load_config, write_snapshot
 from .gate import LOOP_END, checks_only
 from .util import (
+    mask_secrets,
     GitError,
     LockHeld,
     ProcessLock,
@@ -491,9 +492,12 @@ def agent_env(config: dict[str, Any]) -> dict[str, str]:
 
 
 def explanation(stderr: str, limit: int = 2000) -> str:
-    """The end of what the agents printed: usually the developer saying what stopped it."""
+    """The end of what the agents printed: usually the developer saying what stopped it.
+
+    Masked before it is stored (log.jsonl, the conductor's triage file), not only before it is posted.
+    """
     lines = [line for line in stderr.strip().splitlines() if not line.startswith("Warning: this sign-in ends")]
-    text = "\n".join(lines).strip()
+    text = mask_secrets("\n".join(lines)).strip()
     return text if len(text) <= limit else "…" + text[-limit:]
 
 
@@ -589,7 +593,9 @@ def run_pipe(root: Path, epic: dict[str, Any], config: dict[str, Any], integrati
         "timed_out": result.returncode == -1,
         "calls_before": (existing or {}).get("agent_calls", 0),
         "calls_after": attempt_calls,
-        "error": payload.get("error") or (result.stderr.strip()[-500:] if result.returncode else ""),
+        # Masked before it is cut: a cut can remove the prefix (api_key=, BEGIN ...) that identifies a secret.
+        "error": mask_secrets(str(payload.get("error") or "")) or (mask_secrets(result.stderr).strip()[-500:]
+                                                                   if result.returncode else ""),
     }
 
 
@@ -987,6 +993,9 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
 
 def _open_triage(root: Path, epic: dict[str, Any], kind: str, reason: str, detail: str, step: str) -> None:
     """A failed attempt waits for the conductor's decision; its dependents wait too."""
+    reason, detail = mask_secrets(reason), mask_secrets(detail)  # stored in log.jsonl and the triage file
+    if kind == "timeout":
+        epic["timeouts"] = epic.get("timeouts", 0) + 1  # the policy retries a timeout once
     record = {"attempt": epic["attempts"], "kind": kind, "step": step, "reason": reason, "since": time.time()}
     epic.update(status="triage", reason=reason, triage=record)
     conductor.open_triage(root, epic, {**record, "detail": detail})
@@ -1022,7 +1031,8 @@ def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], no
             waited = now - float(record.get("since", now))
             if conductor.is_live(root, now) and waited < config["conductor"]["decide_minutes"] * 60:
                 continue  # the conductor session is open: let it decide
-            action, note = conductor.policy(record.get("kind", "infra"), epic["attempts"], config["pipe"]["max_attempts"])
+            action, note = conductor.policy(record.get("kind", "infra"), epic["attempts"], config["pipe"]["max_attempts"],
+                                            epic.get("timeouts", 0))
             decision = {"action": action, "note": note, "by": "policy"}
         action, note, by = decision["action"], decision.get("note", ""), decision.get("by", "conductor")
         if action == "retry" and epic["attempts"] >= config["pipe"]["max_attempts"]:
@@ -1333,6 +1343,7 @@ def reset_epic(root: Path, config: dict[str, Any], epic_id: str) -> tuple[int, d
         has_pipe = _reopen_pipe(epic, config, "reset by human")
         conductor.close_triage(root, target)
         epic.pop("triage", None)
+        epic.pop("timeouts", None)
         epic.update(status="pending", reason="reset by human", attempts=0, finished_at=None, fresh_build=has_pipe)
     reset = targets
     state.pop("halted", None)

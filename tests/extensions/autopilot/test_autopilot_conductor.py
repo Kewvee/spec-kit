@@ -486,3 +486,90 @@ def test_events_beyond_one_look_wait_for_the_next(make_project):
     second = conductor.new_events(root, limit=3)
     notes = [e.get("n") for e in first + second if e["event"] == "note"]
     assert notes == [0, 1, 2, 3, 4]
+
+
+# ── fixes from the pricefeed review of v1.4.5-autopilot.5 ───────────────────
+
+
+def test_a_timeout_gets_one_retry_then_goes_to_a_human():
+    assert conductor.policy("timeout", 1, 3, timeouts=1)[0] == "retry"
+    # The first timeout after an earlier infrastructure failure still gets its retry.
+    assert conductor.policy("timeout", 2, 3, timeouts=1)[0] == "retry"
+    action, note = conductor.policy("timeout", 2, 3, timeouts=2)
+    assert action == "escalate" and "timed out again" in note and "pipe.timeout_minutes" in note
+    action, note = conductor.policy("timeout", 1, 1, timeouts=1)
+    assert action == "escalate" and "all 1 attempts used" in note
+
+
+def test_the_drive_counts_timeouts(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    _configure(root, pipe="  max_attempts: 5")
+    _plan(root)
+    attempts = []
+
+    def runner(project_root, epic, config, integration):
+        attempts.append(epic["attempts"])
+        return {"pipe": None, "exit_code": -1, "timed_out": True, "error": "", "step": "implement", "detail": ""}
+
+    _, summary = driver.drive(root, load_config(root), pipe_runner=runner)
+    assert attempts == [1, 2]  # one retry, then a human, although 3 attempts were left
+    assert summary["epics"][0]["status"] == "escalated"
+
+
+def test_an_echoed_command_line_is_not_a_permission_problem():
+    echo = "Error: unknown option '--bogus'\nUsage: claude -p --permission-mode auto [--permission-mode acceptEdits]"
+    assert conductor.classify("crash", echo) == "infra"
+    assert conductor.classify("crash", "The permission to write src/a.py was denied.") == "permissions"
+    for refusal in (
+        "Permission to write /home/me/proj/.worktrees/E1/specs/003-market-foundation/spec.md was denied.",
+        "Claude requested permissions to write to /x/spec.md, but you haven't granted it yet.",
+        "I don't have permission to write files in this session.",
+        "Run again with --permission-mode acceptEdits so I can write the spec.",
+    ):
+        assert conductor.classify("crash", refusal) == "permissions", refusal
+
+
+def test_agent_output_is_masked_before_it_is_stored(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    stderr = "Warning: this sign-in ends soon\nfailed with api_key=FAKE-KEY-123\npassword:\n  FAKE-PASS-456\n"
+    detail = driver.explanation(stderr)
+    assert "FAKE-KEY-123" not in detail and "FAKE-PASS-456" not in detail
+    state = driver.load_state(root)
+    epic = state["epics"]["E1"]
+    epic.update(status="running", attempts=1)
+    driver._open_triage(root, epic, "infra", "step plan failed: token=FAKE-TOK-789", "raw secret=FAKE-SEC-000", "plan")
+    stored = (root / ".specify/autopilot/conductor/triage/E1.json").read_text()
+    stored += (root / ".specify/autopilot/log.jsonl").read_text()
+    for secret in ("FAKE-TOK-789", "FAKE-SEC-000"):
+        assert secret not in stored
+
+
+def test_a_cut_error_never_keeps_the_rest_of_a_secret(make_project, tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    config = load_config(root)
+    script = tmp_path / "bin" / "noisy-specify"
+    # No JSON result: the error falls back to the end of stderr, cut to 500 characters.
+    script.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('x' * 600 + ' api_key=' + 'S' * 490)\n"
+                      "sys.exit(1)\n", encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    config["run"]["specify_command"] = str(script)
+    state = driver.load_state(root)
+    epic = state["epics"]["E1"]
+    driver.ensure_integration(root, state, config)
+    driver.prepare_epic_worktree(root, state, epic, config)
+    outcome = driver.run_pipe(root, epic, config, "")
+    assert "S" * 20 not in outcome["error"] and "S" * 20 not in outcome["detail"]
+
+
+def test_stored_explanations_stay_readable():
+    from autopilot_core.util import mask_secrets
+
+    prose = "Run the basic acceptance-criteria check; tokenizer: broken"
+    assert mask_secrets(prose) == prose
+    assert mask_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA==") == "Authorization: *** ***"
+    assert mask_secrets("GITHUB_TOKEN_VALUE=abc123") == "GITHUB_TOKEN_VALUE=***"
