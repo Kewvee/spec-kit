@@ -2,6 +2,16 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.6] - 2026-12-02
+
+> **Experimental.** Personal fork release. Fixes found by a review of the 1.4.5-autopilot.5 upgrade in a project.
+
+### Fixed
+
+- **A pipe timeout was retried up to `pipe.max_attempts` times** when no conductor session decided. That could cost about 6 hours and 3 times the agent calls on an epic that is too big. The fixed policy now retries a timeout once, then escalates it, counting timeouts separately from other failures. The conductor's instructions say the same.
+- **A crash whose output echoed the command line was taken for a permission problem** and escalated instead of retried, because the drive itself passes `--permission-mode`. Only the agent's own refusal phrases count now, including Claude Code's usual wording ("don't have permission to write", "requested permissions … haven't granted", "run again with --permission-mode").
+- **The agent's output was stored unmasked** in `log.jsonl` and the conductor's triage file. Secret-looking values are now masked across line breaks before they are stored, not only before they are posted. They are masked before the text is cut, so a cut can't leave part of a secret behind. The words "basic" and "bot" in plain prose are no longer masked. The raw per-attempt logs in `.specify/autopilot/logs/` are unchanged: local and git-ignored.
+
 ## [1.4.5-autopilot.5] - 2026-12-02
 
 > **Experimental.** Personal fork release. The conductor flow is tested with fake pipes and an in-memory chat app, not in a live run.

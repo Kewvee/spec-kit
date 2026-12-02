@@ -37,10 +37,16 @@ ACTIONS = ("retry", "give-up", "escalate")
 # What Claude Code's agent says when its permission mode stopped it from writing files or
 # running commands. Matched only against the end of its output (PERMISSION_TAIL_LINES), so
 # a tool's own "Permission denied (publickey)" or "blocked by rate limiter" is not taken for it.
+# Only refusal phrases: never flag names such as --permission-mode, which a usage or argv
+# echo carries (the drive itself passes --permission-mode to the agents).
 PERMISSION_RE = re.compile(
     r"(?i)(?:needs? (?:your |an? )?approval (?:for|to)|(?:were|was) (?:all )?held for approval"
     r"|approval (?:for|to) (?:every|each) (?:file|write|edit|shell)|not (?:been )?(?:granted|given) permission to"
-    r"|--permission-mode|acceptEdits|permissions? prompt)"
+    r"|permission to (?:write|edit|create|run|use|modify)\b[^\n]*?(?:was|were|has been|have been) denied"
+    r"|requested permissions? to [^\n]*?(?:haven't|have not) (?:been )?granted"
+    r"|(?:don't|do not|didn't|did not) have permission to (?:write|edit|create|run|modify|make|use)"
+    r"|(?:run|running|re-run|rerun)(?: it| me| this)?(?: again)? (?:with|in) `?(?:--permission-mode|acceptEdits)"
+    r"|permissions? prompt (?:blocked|was not answered))"
 )
 PERMISSION_TAIL_LINES = 25
 # Failure kinds the drive records (see driver._settle).
@@ -81,14 +87,25 @@ def classify(error: str, detail: str) -> str:
     return "permissions" if PERMISSION_RE.search(f"{error}\n{tail}") else "infra"
 
 
-def policy(kind: str, attempts: int, max_attempts: int) -> tuple[str, str]:
-    """The fixed decision when no conductor session decides: (action, note)."""
+def policy(kind: str, attempts: int, max_attempts: int, timeouts: int = 0) -> tuple[str, str]:
+    """The fixed decision when no conductor session decides: (action, note).
+
+    ``timeouts`` counts this epic's timed-out attempts, this one included.
+    """
     if kind == "permissions":
         return "escalate", ("the agent was not allowed to write files or run commands, so another attempt fails "
                             "the same way: set run.agent_permission_mode (for example \"auto\") in "
                             "autopilot-config.yml, then reset the epic")
     if kind == "paused":
         return "escalate", "the workflow paused for input; resume it in the worktree"
+    if kind == "timeout":
+        # One more try can outlast a slow service; a second timeout means the epic is too big for
+        # pipe.timeout_minutes, and each attempt costs hours and a full set of agent calls.
+        if timeouts <= 1 and attempts < max_attempts:
+            return "retry", f"one retry after a timeout ({attempts} of {max_attempts} attempts used)"
+        why = "it timed out again" if timeouts > 1 else f"it timed out with all {max_attempts} attempts used"
+        return "escalate", (f"{why}: the epic is probably too big for pipe.timeout_minutes; "
+                            "split it, or raise the limit, then reset it")
     if kind in ("gate-failed", "gate-escalated"):
         verdict = "failed" if kind == "gate-failed" else "escalated"
         return ("give-up" if kind == "gate-failed" else "escalate"), f"the gate {verdict} it; no automatic retry"

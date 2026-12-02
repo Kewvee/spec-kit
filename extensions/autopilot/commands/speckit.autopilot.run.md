@@ -122,7 +122,8 @@ For each `triage` item:
 
    | Situation | Decision |
    | --- | --- |
-   | A transient failure (agent crash, network, rate limit, timeout on a slow step) | `retry` |
+   | A transient failure (agent crash, network, rate limit) | `retry` |
+   | A first timeout (`kind: timeout`) | `retry` once. A second timeout means the epic is too big for `pipe.timeout_minutes`: `escalate`, so it gets split or the limit raised. Every timed-out attempt costs hours and a full set of agent calls |
    | The developer misunderstood something, or got stuck on a question you can settle | First `AP conductor say --epic <EPIC> --text "<guidance>"`. The next attempt reads it in `thread.md`. Then `retry` |
    | The agent was not allowed to write files or run commands (`kind: permissions`) | `escalate`. Retrying cannot help: the product owner must set `run.agent_permission_mode` (see `autopilot-config.yml`), then reset the epic |
    | The gate failed or escalated it after real work (`gate-failed`, `gate-escalated`) | Read the gate and review findings. If a clear direction would fix it, post it with `say` and `retry`; a retry gets a fresh iteration allowance. If the epic is under-specified or conflicts with another epic, `escalate` |

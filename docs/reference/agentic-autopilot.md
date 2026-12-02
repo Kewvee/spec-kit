@@ -60,7 +60,8 @@ A question for you pauses **only that developer** (`awaiting-human`). Its slot f
 **When an attempt fails.** The epic goes to `triage` and waits for the conductor's decision. Epics that build on it wait too; they are not blocked. The developer posts what went wrong in its own words: the failing step and its explanation. The conductor diagnoses the failure and runs `autopilot.py conductor decide <EPIC> retry|give-up|escalate --note "…"`. A retry can come with guidance (`conductor say --epic <EPIC>`), which the next attempt reads in `thread.md`. A retry starts a fresh workflow run from the first missing artifact; after a gate failure it also gets a fresh iteration allowance. Dependents are blocked only when the epic is given up or escalated, and resetting it later resets them too.
 
 With no conductor session open, or after `conductor.decide_minutes` without a decision, a fixed policy decides:
-- retry an infrastructure failure or a timeout while attempts are left (`pipe.max_attempts`, default 3);
+- retry an infrastructure failure while attempts are left (`pipe.max_attempts`, default 3);
+- retry a timeout once, then escalate it: the epic is probably too big for `pipe.timeout_minutes`;
 - escalate a permission problem, because retrying cannot fix it;
 - keep a gate failure or escalation as it is.
 

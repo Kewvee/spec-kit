@@ -34,7 +34,7 @@ from typing import Any
 from . import chat, driver
 from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name,  # noqa: F401
                         make_connector, token_source, uses_openbao)
-from .util import LockHeld, ensure_state_dir, now_iso, read_json_lenient, write_json
+from .util import SECRET_PATTERNS, LockHeld, ensure_state_dir, mask_secrets, now_iso, read_json_lenient, write_json  # noqa: F401
 
 CLI = Path(__file__).resolve().parents[1] / "autopilot.py"
 CONDUCTOR = "conductor"
@@ -63,18 +63,6 @@ MENTION_RE = re.compile(r"^(?:\s*<@!?[A-Za-z0-9]+>\s*)+")
 GATE_RE = re.compile(r"^(approve|reject)\s+(plan|land)\s+(\S+)\s*(.*)$", re.IGNORECASE | re.DOTALL)
 ANSWER_RE = re.compile(r"^answer\s+(\S+?)[\s:]+(.+)$", re.IGNORECASE | re.DOTALL)
 ACTIVE_SECONDS = 24 * 3600
-# Values that must never reach a chat app, masked in any machine-made text
-# (failure reasons carry pipe stderr and git output).
-SECRET_PATTERNS = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "***"),
-    (re.compile(r"xox[a-z]-[A-Za-z0-9-]+"), "***"),  # Slack tokens
-    (re.compile(r"[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}"), "***"),  # Discord bot tokens
-    (re.compile(r"(?i)(webhooks/\d+/)[\w-]+"), r"\1***"),  # Discord webhook URLs
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16})\b"), "***"),
-    (re.compile(r"(?i)\b(bearer|bot|basic)\s+[\w.~+/=-]{16,}"), r"\1 ***"),
-    (re.compile(r"(?i)\b((?:[a-z_]*token|secret|password|passwd|api[_-]?key|authorization)\w*\s*[=:]\s*)\S+"), r"\1***"),
-    (re.compile(r"(?i)(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),  # credentials in URLs
-)
 
 
 class BridgeError(RuntimeError):
@@ -428,10 +416,7 @@ def public_block(root: Path, text: Any, limit: int = 1500) -> str:
     Secrets are masked over the whole text first: a key block or a
     ``password:`` with its value on the next line spans lines.
     """
-    raw = str(text or "")
-    for pattern, replacement in SECRET_PATTERNS:
-        raw = re.compile(pattern.pattern, pattern.flags | re.DOTALL).sub(replacement, raw)
-    lines = [public_text(root, line, limit) for line in raw.splitlines()]
+    lines = [public_text(root, line, limit) for line in mask_secrets(str(text or "")).splitlines()]
     kept: list[str] = []
     for line in lines:
         if line or (kept and kept[-1]):

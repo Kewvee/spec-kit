@@ -21,6 +21,35 @@ SYNCED_MANIFEST = "synced.json"
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
+# Values that must never be stored or posted: masked in machine-made text
+# (failure reasons and agent output carry pipe stderr and git output).
+SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "***"),
+    (re.compile(r"xox[a-z]-[A-Za-z0-9-]+"), "***"),  # Slack tokens
+    (re.compile(r"[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}"), "***"),  # Discord bot tokens
+    (re.compile(r"(?i)(webhooks/\d+/)[\w-]+"), r"\1***"),  # Discord webhook URLs
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16})\b"), "***"),
+    (re.compile(r"(?i)\b(bearer)\s+[\w.~+/=-]{16,}"), r"\1 ***"),
+    # "basic" and "bot" are also plain words: only a credential-shaped value (a digit or a capital)
+    # is masked, so "the basic acceptance-criteria check" stays readable for the conductor.
+    (re.compile(r"(?i)\b(bot|basic)\s+(?=[\w.~+/=-]*(?-i:[0-9A-Z]))[\w.~+/=-]{16,}"), r"\1 ***"),
+    # A key name, optionally with _suffixes (TOKEN_VALUE), but not a longer word (tokenizer).
+    (re.compile(r"(?i)\b([a-z_]*(?:token|secret|password|passwd|api[_-]?key|authorization)(?:_[a-z0-9]+)*\b"
+                r"\s*[=:]\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),  # credentials in URLs
+)
+
+
+def mask_secrets(text: str) -> str:
+    """Mask secret-looking values over the whole text, across line breaks.
+
+    A key block, or a ``password:`` whose value is on the next line, spans lines.
+    """
+    for pattern, replacement in SECRET_PATTERNS:
+        text = re.compile(pattern.pattern, pattern.flags | re.DOTALL).sub(replacement, text)
+    return text
+
+
 def now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
 
