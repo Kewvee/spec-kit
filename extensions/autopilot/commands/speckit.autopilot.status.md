@@ -20,11 +20,12 @@ Optional: an epic id (for example `E2`) to report on that epic in depth.
 
 2. Report, briefly:
    - **Stage** in plain words, with the run ID: no plan yet; plan waiting for approval; plan rejected; running (with the drive's pid); interrupted (drive not running, work left); waiting for the final-merge approval; final merge held; landed. Mention a pending stop request.
-   - **Epics**: a table of id, status, iterations and a short note. Statuses mean: `pending` (waiting for dependencies or a free slot), `running`, `awaiting-human` (the developer asked a product question and waits; the others continue), `merged`, `failed` (cap or timeout), `escalated` (needs a human), `blocked` (a dependency did not merge).
+   - **Epics**: a table of id, status, iterations and a short note. Statuses mean: `pending` (waiting for dependencies or a free slot), `running`, `triage` (an attempt failed; the conductor is deciding, and epics that build on it wait), `awaiting-human` (the developer asked a product question and waits; the others continue), `merged`, `failed` (given up), `escalated` (needs a human), `blocked` (a dependency was given up or escalated).
    - **Questions for the product owner** (`questions_for_human`): each question with its options and the lead's recommendation. Say they are answered with `__SPECKIT_COMMAND_AUTOPILOT_RUN__`.
    - **Team decisions**: how many decisions `.specify/autopilot/decisions.md` holds, and the latest few in one line each.
    - **Budget**: `agent_calls_used` against `run.max_agent_calls` from `.specify/extensions/autopilot/autopilot-config.yml`, and any `halted` reason.
-   - **Recent events**: only the meaningful ones (start, merged, escalated, blocked, retry, halt).
+   - **Recent events**: only the meaningful ones (start, attempt-failed, retry, merged, escalated, blocked, halt).
+   - **Conductor**: whether a conductor session is open (`conductor_live`), and what waits for it (`triage`, `questions_for_conductor`).
    - **Team chat** (`chat`): when a provider is connected, whether the bridge runs, `pending` messages, and any `last_error` (a credentials or permission problem stops delivery; `__SPECKIT_COMMAND_AUTOPILOT_CHAT__ check` explains the fix). Mention approvals given in chat (`approvals`).
 
 3. For each `failed` or `escalated` epic, or the epic named in the input, explain **why** from the evidence. Do not guess.

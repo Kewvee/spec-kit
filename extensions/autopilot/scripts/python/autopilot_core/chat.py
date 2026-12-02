@@ -152,12 +152,14 @@ def load_thread(root: Path, key: str) -> list[dict[str, Any]]:
 
 # ── what agents see ──────────────────────────────────────────────────────────
 
-AUTHOR_LABELS = {"owner": "Product owner", "lead": "Team lead", "reviewer": "Reviewer", "autopilot": "Autopilot"}
+# "lead" and "autopilot" are older names of the conductor, still in existing journals.
+AUTHOR_LABELS = {"owner": "Product owner", "conductor": "Conductor", "lead": "Conductor", "autopilot": "Conductor",
+                 "reviewer": "Reviewer"}
 
 
 def author_label(author: str) -> str:
     if author.startswith("dev-"):
-        return f"Developer ({author[4:]})"
+        return f"Developer {author[4:]}"
     return AUTHOR_LABELS.get(author, author)
 
 
@@ -170,10 +172,10 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
     lines = [
         f"# Team thread: {title}",
         "",
-        "Your epic's conversation so far, oldest first: questions, the lead's answers, gate and review",
+        "Your epic's conversation so far, oldest first: questions, the conductor's answers and decisions, gate and review",
         "results, decisions, and notes from the product owner. It is the team's memory: read it to know",
         "what was already tried, asked and decided. A note from the **Product owner** binds like a team",
-        "decision. Do not reply here; ask the lead through the inbox (see epic-context.md).",
+        "decision. Do not reply here; ask the conductor through the inbox (see epic-context.md).",
         "",
     ]
     if team_notes:

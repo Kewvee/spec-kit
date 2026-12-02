@@ -39,9 +39,10 @@ pipe:
   stuck_after: 2
   # Wall-clock limit for one epic's workflow run.
   timeout_minutes: 120
-  # Re-launches after an infrastructure failure (agent CLI crash, not a gate failure).
-  max_attempts: 1
-  # Questions one developer may ask the team lead before the epic counts as
+  # Attempts per epic. After a failed attempt the conductor decides: retry, give
+  # up, or hand it to you. Epics that depend on it wait meanwhile.
+  max_attempts: 3
+  # Questions one developer may ask the conductor before the epic counts as
   # under-specified and goes to a human.
   max_questions: 8
 
@@ -66,13 +67,33 @@ run:
   setup: ""
   # Integration key for pipes; empty uses the project's integration.
   integration: ""
+  # Claude Code permission mode for the unattended agents. Without one, every
+  # file write waits for an approval nobody gives, and the agent stops.
+  # auto: Claude Code's safety classifier approves normal work (edits, tests,
+  # git in the worktree) and blocks risky actions. Also: acceptEdits (edits
+  # only; shell commands need allow rules in .claude/settings.json),
+  # bypassPermissions (no checks: only in a sandbox), dontAsk, or "" to use the
+  # project's own Claude Code settings.
+  agent_permission_mode: "auto"
   # Optional different model for the reviewer agent.
   reviewer_model: ""
-  # Optional model for the team lead answering developers' questions
-  # (a stronger model than the developers' is a good choice).
+  # Optional model for the headless conductor, which answers developers'
+  # questions when no conductor session is open (a stronger model than the
+  # developers' is a good choice).
   lead_model: ""
   # Untracked or ignored paths copied into each worktree when missing there.
   sync_paths: [".specify", ".claude", ".github/agents", ".github/prompts", ".github/skills", ".gemini", ".codex", ".opencode", ".agents", ".cursor", ".windsurf", ".kiro"]
+
+conductor:
+  # The conductor is the agent session that planned the run
+  # (/speckit.autopilot.run). While it is open it answers the developers'
+  # questions and decides what happens after a failed attempt. When it is
+  # closed, the headless conductor answers and a fixed policy decides: retry
+  # an infrastructure failure, stop on a permission problem or a gate failure.
+  # Minutes a developer waits for the open session's answer:
+  answer_minutes: 10
+  # Minutes a failed epic waits for the open session's decision:
+  decide_minutes: 15
 
 chat:
   # Team chat (Slack or Discord): every epic gets a thread you can follow and

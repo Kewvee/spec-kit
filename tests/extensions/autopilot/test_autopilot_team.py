@@ -63,7 +63,7 @@ def test_spec_markers_and_inbox_questions_are_filed_for_the_lead(project):
     filed = json.loads((project / ".specify/autopilot/pipes/003-export/questions/003-Q1.json").read_text())
     assert filed["options"] == ["ISO", "epoch"] and filed["blocking"] is True
     # The standalone checkout still gets a brief with the asking protocol.
-    assert "Asking the team lead" in (project / ".specify/autopilot/context/epic-context.md").read_text()
+    assert "Asking the conductor" in (project / ".specify/autopilot/context/epic-context.md").read_text()
 
 
 def test_answers_become_decisions_spec_edits_and_tasks(project):
@@ -125,7 +125,7 @@ def test_lead_that_edits_files_is_escalated(project):
     _answer(project, consult, {"answer": "CSV"})
     (project / "lead_was_here.py").write_text("x = 1\n", encoding="utf-8")
     _, out = _cli(project, "record", "--stage", "build")
-    assert out["status"] == "escalated" and "team lead changed the working tree" in out["reason"]
+    assert out["status"] == "escalated" and "headless conductor changed the working tree" in out["reason"]
 
 
 def test_lead_that_does_not_answer_twice_hands_the_question_to_a_human(project):

@@ -1,24 +1,26 @@
-"""The team around each pipe: shared context, questions to the lead, decisions.
+"""The team around each pipe: shared context, questions to the conductor, decisions.
 
-The autopilot runs like a development team. The conductor is the **team lead**,
-each pipe is a **developer**, the person running it is the **product owner**.
-No developer works blind:
+The autopilot runs like a development team. The **conductor** (the agent
+session that planned the run) leads it, each pipe is a **developer**, and the
+person running it is the **product owner**. No developer works blind:
 
 * **Context** — before every step a developer reads ``.specify/autopilot/context/``:
-  ``program.md`` (the lead's team handbook: product, architecture, conventions,
-  contracts between epics), ``epic-context.md`` (generated here: where this
-  epic fits, what is already built, who is working in parallel on what, who
-  waits on it, how to ask) and ``decisions.md`` (every answer given so far).
+  ``program.md`` (the conductor's team handbook: product, architecture,
+  conventions, contracts between epics), ``epic-context.md`` (generated here:
+  where this epic fits, what is already built, who is working in parallel on
+  what, who waits on it, how to ask) and ``decisions.md`` (every answer so far).
 * **Questions** — a developer that hits a costly-to-guess question writes a
   question file to ``.specify/autopilot/inbox/questions/`` and carries on with
   other work. Unresolved ``[NEEDS CLARIFICATION`` markers in spec.md become
-  questions too. ``collect`` files them; the lead agent answers or marks one
+  questions too. ``collect`` files them and, while a conductor session is open,
+  waits for its answers (``conductor.answer_minutes``); the headless conductor
+  (``speckit.autopilot.lead``) answers whatever is left or marks it
   ``needs_human``; ``record`` turns answers into program-wide decisions and
   hands them back as spec edits or tasks. A question for the product owner
   pauses only that developer (``awaiting-human``).
 * **Decisions** — every answer is published to the main checkout's decision
   log, so a later developer asking the same question gets the same answer
-  without another lead call.
+  without another conductor call.
 """
 
 from __future__ import annotations
@@ -27,10 +29,11 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
-from . import chat
+from . import chat, conductor
 from . import spec as spec_mod
 from .gate import LOOP_END, _rel, ensure_pipe, pipe_dir, save_pipe
 from .questions import answered as _answered
@@ -49,10 +52,10 @@ from .util import (
 CONTEXT_DIR = Path(".specify") / "autopilot" / "context"
 INBOX_DIR = Path(".specify") / "autopilot" / "inbox" / "questions"
 MARKER_RE = re.compile(r"\[NEEDS CLARIFICATION:?\s*([^\]]*)\]")
-QUESTION_PROTOCOL = """## Asking the team lead
+QUESTION_PROTOCOL = """## Asking the conductor
 
 Decide small things yourself and record them as assumptions (in research.md or
-the spec's Assumptions section). Ask the lead when a wrong guess would be costly
+the spec's Assumptions section). Ask the conductor when a wrong guess would be costly
 to undo: a contract another epic uses, the data model, public behavior,
 security, or requirements that seem to conflict. First check decisions.md: it may
 already be answered.
@@ -71,11 +74,17 @@ the question does not block:
 }
 ```
 
-Never ask in chat: nobody is reading it. The lead's answers come back as tasks in
+Never ask in chat: nobody is reading it. The conductor's answers come back as tasks in
 tasks.md (and edits to spec.md for spec questions) and appear in decisions.md.
 Your question and the answer also appear in thread.md, your epic's conversation,
 which the product owner can follow and comment on.
 """
+
+
+# Who answered, as the team sees it.
+WHO = {"lead": "conductor, headless", "conductor": "conductor"}
+ANSWER_POLL_SECONDS = 10
+_sleep = time.sleep
 
 
 class TeamError(RuntimeError):
@@ -116,7 +125,7 @@ def render_decisions(decisions: list[dict[str, Any]]) -> str:
     lines = [
         "# Team decisions",
         "",
-        "Answers the lead or the product owner gave to developers' questions. They bind every epic:",
+        "Answers the conductor or the product owner gave to developers' questions. They bind every epic:",
         "follow them, and do not ask again what is answered here.",
         "",
     ]
@@ -204,7 +213,7 @@ def write_epic_context(root: Path, worktree: Path, state: dict[str, Any], epic_i
     lines = [
         f"# Your assignment: {epic_id} — {epic['title']}",
         "",
-        f"You are a developer on the team building **{product}**. The team lead split the work into "
+        f"You are a developer on the team building **{product}**. The conductor split the work into "
         f"{len(epics)} epics; this one is yours. Read `program.md` for the big picture (architecture, "
         "conventions, contracts between epics) and `decisions.md` for everything already decided. "
         "Your work must fit both.",
@@ -237,7 +246,7 @@ def write_epic_context(root: Path, worktree: Path, state: dict[str, Any], epic_i
     lines += [line(i, f" — needs: {epics[i]['title']}") for i in downstream] if downstream else ["- No epic depends on this one."]
     lines += ["", "## Your files", "", "Stay inside what this epic declared: "
               + (", ".join(f"`{t}`" for t in epic["touches"]) or "_undeclared_")
-              + ". If you must change something else, ask the lead first.", "", QUESTION_PROTOCOL]
+              + ". If you must change something else, ask the conductor first.", "", QUESTION_PROTOCOL]
     target = worktree / CONTEXT_DIR
     target.mkdir(parents=True, exist_ok=True)
     (target / "epic-context.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -285,7 +294,7 @@ def _ask_owner(project_root: Path, state: dict[str, Any], question: dict[str, An
         lines.append(f"Why it is yours to decide: {answer['why']}")
     lines.append(f"Reply in this thread with your decision (or `answer {question['id']} <decision>`). "
                  "Only this developer waits; the rest of the team carries on.")
-    _say(project_root, state, "lead", "\n".join(lines), "owner-question", question=question["id"], mention_owner=True)
+    _say(project_root, state, "conductor", "\n".join(lines), "owner-question", question=question["id"], mention_owner=True)
 
 
 # ── questions ────────────────────────────────────────────────────────────────
@@ -295,6 +304,19 @@ def _questions_dir(project_root: Path, feature_dir: Path) -> Path:
     path = pipe_dir(project_root, feature_dir) / "questions"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _wait_for_conductor(project_root: Path, qdir: Path, config: dict[str, Any],
+                        waiting: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The conductor session is open: give it time to answer before the headless conductor does."""
+    ids = {q["id"] for q in waiting}
+    # The consult step's own timeout (autopilot-epic workflow) is an hour.
+    deadline = time.time() + min(config["conductor"]["answer_minutes"], 50) * 60
+    remaining = waiting
+    while remaining and time.time() < deadline and conductor.is_live(main_root(project_root)):
+        _sleep(ANSWER_POLL_SECONDS)
+        remaining = [q for q in load_questions(qdir) if q["id"] in ids and not _answered(q) and not _needs_human(q)]
+    return remaining
 
 
 def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, Any]:
@@ -372,7 +394,7 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
                     "answer": decision["answer"], "rationale": f"Already decided in {decision['id']}.",
                     "decided_by": "decision-log", "decision_id": decision["id"],
                 })
-                _say(project_root, state, "lead", f"{question['id']}: already decided in {decision['id']}: "
+                _say(project_root, state, "conductor", f"{question['id']}: already decided in {decision['id']}: "
                      f"{decision['answer']}", "answer", question=question["id"], decision=decision["id"])
     questions = load_questions(qdir)
 
@@ -383,6 +405,8 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
         return {"open": 0, "finished": True, "status": state["status"], "lead_args": "", "problems": problems}
 
     open_questions = [q for q in questions if not _answered(q) and not _needs_human(q)]
+    if open_questions and conductor.is_live(main_root(project_root)):
+        open_questions = _wait_for_conductor(project_root, qdir, config, open_questions)
     if open_questions:
         state["consults"] = state.get("consults", 0) + 1
         state["lead_tree"] = tree_fingerprint(project_root)
@@ -407,8 +431,8 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
     if state["status"] in LOOP_END:
         return {"finished": True, "status": state["status"], "reason": state["reason"]}
     if state.get("lead_tree") and tree_fingerprint(project_root) != state["lead_tree"]:
-        state.update(status="escalated", reason="the team lead changed the working tree while answering; "
-                     "the lead must only answer questions", finished_at=now_iso())
+        state.update(status="escalated", reason="the headless conductor changed the working tree while answering; "
+                     "it must only answer questions", finished_at=now_iso())
         state.pop("lead_tree", None)
         save_pipe(project_root, feature_dir, state)
         return {"finished": True, "status": state["status"], "reason": state["reason"]}
@@ -454,9 +478,10 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
             question["applied"] = True
             applied.append(question["id"])
             if answer.get("decided_by") != "decision-log":
-                who = str(answer.get("decided_by", "lead"))
+                who = WHO.get(str(answer.get("decided_by", "lead")), str(answer.get("decided_by", "lead")))
                 why = f" Why: {answer['rationale']}" if answer.get("rationale") and who != "product owner" else ""
-                _say(project_root, state, "lead" if who == "lead" else "autopilot",
+                # The conductor records every decision; the product owner's own words are posted by them.
+                _say(project_root, state, "conductor",
                      f"✅ **{decision_id}** ({who}) for {question['id']}: {text}{why}", "decision",
                      question=question["id"], decision=decision_id)
         elif _needs_human(question):
@@ -468,7 +493,7 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
         else:
             question["lead_attempts"] = question.get("lead_attempts", 0) + 1
             if question["lead_attempts"] >= 2:
-                why = {"needs_human": True, "why": "the team lead did not answer it twice"}
+                why = {"needs_human": True, "why": "the conductor did not answer it twice"}
                 write_json(qdir / f"{question['id']}.answer.json", why)
                 waiting.append(question)
                 _ask_owner(project_root, state, question, why)

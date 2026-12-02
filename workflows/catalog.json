@@ -38,7 +38,7 @@
       "name": "Autopilot Epic Pipe",
       "description": "One epic, unattended: specify → plan → tasks, then implement → converge → gate → independent review until the deterministic gate passes or a cap is hit",
       "author": "GitHub",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "url": "https://raw.githubusercontent.com/github/spec-kit/main/workflows/autopilot-epic/workflow.yml",
       "tags": ["autonomous", "quality-gate", "sdd"],
       "bundled": true

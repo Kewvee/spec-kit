@@ -76,6 +76,10 @@ class FakeApp:
     def thread_by_title(self, prefix: str) -> tuple[str, dict]:
         return next((ref, t) for ref, t in self.threads.items() if t["title"].startswith(prefix))
 
+    def run_thread(self, run: str) -> tuple[str, dict]:
+        """The run's thread: titled after what the team delivers, the run ID in its status line."""
+        return next((ref, t) for ref, t in self.threads.items() if "run" in t["tags"] and f"run {run}" in t["status"])
+
     def say(self, thread: str, text: str, author: str = OWNER, bot: bool = False) -> None:
         self.typed.setdefault(thread, []).append(Inbound(ref=self._ref(), author_id=author, is_bot=bot, text=text))
 
@@ -112,7 +116,7 @@ def test_journal_round_trip_and_thread_md(tmp_path):
     out = chat.write_thread_context(tmp_path, tmp_path / "ctx", "r1127-ab12-E1", "E1 · Export", "run-r1127-ab12")
     text = out.read_text()
     assert "No new infrastructure." in text.split("## This epic")[0]  # team-wide owner notes first
-    assert "**Developer (E1)**" in text and "question=001-Q1" in text and "**Product owner**" in text
+    assert "**Developer E1**" in text and "question=001-Q1" in text and "**Product owner**" in text
 
 
 def test_chat_config_is_validated_and_never_holds_tokens(tmp_path):
@@ -136,7 +140,7 @@ def test_a_run_is_mirrored_and_the_owner_approves_and_answers_in_chat(make_proje
     run = out["run_id"]
     bridge, app = _bridge(root)
     bridge.tick()
-    ref, run_thread = app.thread_by_title(f"Run {run}")
+    ref, run_thread = app.run_thread(run)
     first = run_thread["messages"][0]
     assert f"approve plan {run}" in first.text and first.mention_owner is True
     assert "needs-owner" in run_thread["tags"]
@@ -166,7 +170,7 @@ def test_a_run_is_mirrored_and_the_owner_approves_and_answers_in_chat(make_proje
     assert e1["tags"] == ["epic", "needs-owner"]
     _, e2 = app.thread_by_title("E2 · Epic beta")
     assert e2["tags"] == ["epic", "merged"] and any("gate green" in m.text for m in e2["messages"])
-    assert any(m.author == "reviewer" for m in e2["messages"])
+    assert any(m.author == "Reviewer" for m in e2["messages"])
 
     # A plain reply in the epic's thread answers its only open question.
     app.say(e1_ref, "CSV only for now")
@@ -191,7 +195,7 @@ def test_owner_notes_reach_the_developers(make_project):
     run = _plan(root)
     bridge, app = _bridge(root)
     bridge.tick()
-    ref, _ = app.thread_by_title(f"Run {run}")
+    ref, _ = app.run_thread(run)
     app.say(ref, "Keep the CSV columns in the same order as the screen.")
     bridge.tick()
     assert app.reactions[-1][1] is True
@@ -206,7 +210,7 @@ def test_commands_stop_resume_status(make_project):
     run = _plan(root)
     bridge, app = _bridge(root)
     bridge.tick()
-    ref, thread = app.thread_by_title(f"Run {run}")
+    ref, thread = app.run_thread(run)
     app.say(ref, "stop")
     bridge.tick()
     assert driver.stop_file(root).exists()
@@ -232,7 +236,7 @@ def test_delivery_resumes_in_order_after_an_outage(tmp_path, make_project):
     result = bridge.tick()
     assert result["pending"] == 3 and bridge.last_error
     bridge.tick()
-    _, thread = app.thread_by_title(f"Run {run}")
+    _, thread = app.run_thread(run)
     assert [m.text for m in thread["messages"][-3:]] == ["update 0", "update 1", "update 2"]
     assert json.loads((root / ".specify/autopilot/chat/health.json").read_text())["ok"] is True
 
@@ -249,7 +253,7 @@ def test_a_backlog_is_folded_into_one_digest(make_project):
     for index in range(30):
         chat.post(root, chat.run_thread(run), "autopilot", f"loop {index}")
     bridge.tick()
-    _, thread = app.thread_by_title(f"Run {run}")
+    _, thread = app.run_thread(run)
     digest = thread["messages"][-1].text
     assert digest.startswith("30 updates") and "loop 29" in digest and len(thread["messages"]) <= 4
     assert bridge.pending() == 0
@@ -278,7 +282,7 @@ def test_a_new_app_needs_confirmation_before_posting_history(make_project):
     bridge, app = _bridge(root, app)
     bridge.state["connected_at"] = "2099-01-01T00:00:00+00:00"  # everything so far counts as history
     bridge.tick()
-    _, thread = app.thread_by_title(f"Run {run}")
+    _, thread = app.run_thread(run)
     assert all("replayed" in m.text for m in thread["messages"])
 
 
@@ -324,7 +328,7 @@ def test_replay_confirmed_while_the_bridge_waits_takes_effect(make_project):
     assert bridge.tick() == {"blocked": "replay confirmation needed"}
     bridge_mod.confirm_replay(root, load_config(root))  # `chat replay --confirm` from another process
     assert "blocked" not in bridge.tick()
-    _, thread = app.thread_by_title(f"Run {run}")
+    _, thread = app.run_thread(run)
     assert any("An old note." in m.text for m in thread["messages"])
 
 
@@ -336,7 +340,7 @@ def test_one_broken_thread_does_not_stop_the_others(make_project):
     epic_key = chat.epic_thread(run, "E1")
     chat.post(root, epic_key, "dev-E1", "Starting.")
     bridge.tick()
-    run_ref, _ = app.thread_by_title(f"Run {run}")
+    run_ref, _ = app.run_thread(run)
     e1_ref, _ = app.thread_by_title("E1 · Epic alpha")
     app.broken.add(run_ref)  # the owner deleted the run's thread in the app
     chat.post(root, epic_key, "dev-E1", "Halfway.")
@@ -352,7 +356,7 @@ def test_a_failing_command_is_answered_not_fatal(make_project, monkeypatch):
     run = _plan(root)
     bridge, app = _bridge(root)
     bridge.tick()
-    ref, thread = app.thread_by_title(f"Run {run}")
+    ref, thread = app.run_thread(run)
 
     def broken(*args, **kwargs):
         raise RuntimeError(f"git failed in {root}/.git: token=xoxb-1-2-abc")
@@ -481,7 +485,7 @@ def test_a_second_rotation_is_picked_up_too_but_not_twice_in_a_row(make_project,
     code, out = bridge_mod.serve(root, config, connector=app, sleep=between_ticks)
     assert code == 0, out
     assert len(reads) == 2  # each rotation recovered with exactly one re-read
-    _, thread = app.thread_by_title(f"Run {run}")
+    _, thread = app.run_thread(run)
     assert thread["messages"][-1].text == "more news"
 
 

@@ -4,9 +4,9 @@ description: "Conductor: plan epics from the requirements as a dependency DAG th
 
 # Autopilot Epic Planning
 
-You are the **conductor**, the **team lead** of an autonomous development team. Read the project's requirements and split them into **epics**: independently specifiable, buildable and testable slices, each of which will become one Spec Kit feature (`specs/NNN-slug/`) built by its own unattended pipe (`specify → plan → tasks → implement → converge → gate → review`, looping until a deterministic gate passes).
+You are the **conductor**, the leader of an autonomous development team. Read the project's requirements and split them into **epics**: independently specifiable, buildable and testable slices, each of which will become one Spec Kit feature (`specs/NNN-slug/`) built by its own unattended pipe (`specify → plan → tasks → implement → converge → gate → review`, looping until a deterministic gate passes).
 
-Each pipe is a **developer** working unattended. You plan **once**. After a human approves the plan, plain code schedules the epics, creates the worktrees, enforces caps and merges results. You do not coordinate pipes, so the plan must carry everything they need. Developers must never work blind: every one of them reads your **team handbook** (`program.md`) before every step, and when they hit a costly question it is answered from that handbook. Write it to be enough.
+Each pipe is a **developer** working unattended. You plan **once**. After a human approves the plan, plain code schedules the epics, creates the worktrees, enforces caps and merges results. The plan must carry everything they need. Developers must never work blind: every one of them reads your **team handbook** (`program.md`) before every step, and when they hit a costly question you, or a headless instance of you, answer it from that handbook. Write it to be enough.
 
 ## User Input
 
@@ -41,6 +41,7 @@ Write exactly three files and nothing else. Do not create branches, worktrees, o
 ```json
 {
   "schema": 1,
+  "title": "Invoicing for small shops: create, send and track invoices",
   "requirements": "docs/requirements",
   "epics": [
     {
@@ -62,6 +63,7 @@ Write exactly three files and nothing else. Do not create branches, worktrees, o
 
 Field rules (the scheduler rejects a plan that breaks them):
 
+- `title` (top level): one line saying what the team will deliver. It names the run's thread in the team chat, so write it for the product owner, not as an ID.
 - `id`: short, unique, starts with a letter (`E1`, `E2`, ...).
 - `slug`: unique lowercase kebab-case, at most 50 characters; becomes `specs/NNN-<slug>` and branch `autopilot/NNN-<slug>`.
 - `title`, `acceptance` (non-empty list) required; `depends_on` must reference existing ids.

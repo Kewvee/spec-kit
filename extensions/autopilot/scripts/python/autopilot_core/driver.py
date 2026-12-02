@@ -36,6 +36,7 @@ from typing import Any
 import secrets as _secrets
 
 from . import chat
+from . import conductor
 from . import dag as dag_mod
 from . import team
 from .config import ConfigError, configured_checks, load_config, write_snapshot
@@ -71,6 +72,12 @@ GATES = ("plan", "land")
 # Charged for an attempt that crashed before its pipe recorded any work
 # (specify, plus the spec consult that may follow it).
 UNRECORDED_ATTEMPT_CALLS = 3
+# How often the drive looks for the conductor's decision on a failed attempt.
+TRIAGE_POLL_SECONDS = 10
+
+
+def _triaging(state: dict[str, Any]) -> bool:
+    return any(e["status"] == "triage" for e in state["epics"].values())
 
 
 class DriverError(RuntimeError):
@@ -163,6 +170,26 @@ def preflight(root: Path, config: dict[str, Any], requirements: str, baseline: b
 
 
 # ── plan-check ───────────────────────────────────────────────────────────────
+
+
+def _plan_title(plan: Any, program: str) -> str:
+    """The plan's ``title``, else the handbook's first heading."""
+    title = plan.get("title") if isinstance(plan, dict) else None
+    if not (isinstance(title, str) and title.strip()):
+        title = next((line[2:] for line in program.splitlines() if line.startswith("# ")), "")
+    return " ".join(title.split())[:120]
+
+
+def run_title(root: Path, state: dict[str, Any]) -> str:
+    """What this run builds, for people: never just the run ID."""
+    title = state.get("title")
+    if not (isinstance(title, str) and title.strip()):
+        program = root / ".specify" / "autopilot" / "program.md"
+        try:
+            title = _plan_title(None, program.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            title = ""
+    return title or f"Autopilot run {run_id(state)}"
 
 
 def _default_worktree_root(root: Path) -> Path:
@@ -268,6 +295,8 @@ def plan_check(root: Path, config: dict[str, Any], reset: bool = False) -> tuple
         "integration_worktree": str(worktree_root / "_integration"),
         "worktree_root": str(worktree_root),
         "agent_calls_used": 0,
+        # What the team is building: the run thread's title in the team chat.
+        "title": _plan_title(data, program.read_text(encoding="utf-8")),
         "notes": notes,
         "order": order,
         "epics": epic_states,
@@ -446,6 +475,28 @@ def _stop_orphaned_worker(worktree: Path) -> None:
     (worktree / ".specify" / "autopilot" / WORKER_FILE).unlink(missing_ok=True)
 
 
+def agent_env(config: dict[str, Any]) -> dict[str, str]:
+    """Environment for the unattended agents: the permission mode they work in.
+
+    Claude Code in ``-p`` mode cannot ask anyone for approval: without a mode
+    that allows edits, every file write is refused and the developer stops.
+    An operator's own ``--permission-mode`` (or skip flag) in the variable wins.
+    """
+    mode = config["run"].get("agent_permission_mode", "")
+    name = "SPECKIT_INTEGRATION_CLAUDE_EXTRA_ARGS"
+    extra = os.environ.get(name, "").strip()
+    if not mode or "--permission-mode" in extra or "--dangerously-skip-permissions" in extra:
+        return {}
+    return {name: f"{extra} --permission-mode {mode}".strip()}
+
+
+def explanation(stderr: str, limit: int = 2000) -> str:
+    """The end of what the agents printed: usually the developer saying what stopped it."""
+    lines = [line for line in stderr.strip().splitlines() if not line.startswith("Warning: this sign-in ends")]
+    text = "\n".join(lines).strip()
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
 def run_pipe(root: Path, epic: dict[str, Any], config: dict[str, Any], integration: str) -> dict[str, Any]:
     """Run (or resume) one epic's workflow in its worktree. Thread-safe: touches only its worktree."""
     worktree = Path(epic["worktree"])
@@ -493,6 +544,7 @@ def run_pipe(root: Path, epic: dict[str, Any], config: dict[str, Any], integrati
         "AUTOPILOT_BASE": epic["base_commit"] or "",
         # The lead's handbook and the shared decision log live in the main checkout.
         "AUTOPILOT_ROOT": str(root),
+        **agent_env(config),
     }
     worker_file = ensure_state_dir(worktree) / WORKER_FILE
 
@@ -525,7 +577,11 @@ def run_pipe(root: Path, epic: dict[str, Any], config: dict[str, Any], integrati
             payload = {}
     latest_id, latest_status = _latest_run(worktree)
     attempt_calls = (_pipe_state(epic) or {}).get("agent_calls")
+    step = payload.get("current_step_id")
     return {
+        "step": step if isinstance(step, str) else "",
+        # What the agents said: the developer's own explanation of what went wrong.
+        "detail": explanation(result.stderr) if result.returncode else "",
         "pipe": _pipe_state(epic),
         "exit_code": result.returncode,
         "run_id": payload.get("run_id") or latest_id,
@@ -610,11 +666,12 @@ def _resume_answered(root: Path, state: dict[str, Any]) -> None:
         if pipe and pipe.get("status") == "awaiting-human":
             pipe.update(status="running", reason="answered by the product owner")
             write_json(pipe_file, pipe)
-        epic.update(status="pending", reason="answered by the product owner", fresh_build=True)
+        # Not a new attempt: nothing failed (pipe.max_attempts counts failures the conductor retries).
+        epic.update(status="pending", reason="answered by the product owner", fresh_build=True, resumed=True)
         log(root, "answered", epic=epic["id"])
 
 
-def _checkouts(root: Path) -> list[tuple[str | None, Path]]:
+def checkouts(root: Path) -> list[tuple[str | None, Path]]:
     """Every checkout that can hold pipe questions: epic worktrees, then this one."""
     state = read_json(ensure_state_dir(root) / "state.json")
     epics = [(e["id"], Path(e["worktree"])) for e in state["epics"].values()] if state else []
@@ -622,12 +679,12 @@ def _checkouts(root: Path) -> list[tuple[str | None, Path]]:
 
 
 def human_questions(root: Path) -> list[dict[str, Any]]:
-    return team.open_human_questions(_checkouts(root))
+    return team.open_human_questions(checkouts(root))
 
 
 def answer(root: Path, question_id: str, text: str) -> tuple[int, dict[str, Any]]:
     try:
-        result = team.answer_question(_checkouts(root), question_id, text)
+        result = team.answer_question(checkouts(root), question_id, text)
     except team.TeamError as exc:
         return 1, {"ok": False, "error": str(exc)}
     still_open = [q["id"] for q in human_questions(root)]
@@ -800,6 +857,8 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
     halted = ""
     with ThreadPoolExecutor(max_workers=config["run"]["max_parallel"]) as pool:
         while True:
+            if _decide_triage(root, state, config):
+                save_state(root, state)  # a later `conductor decide` must see the epic is no longer waiting
             _block_dependents(root, state)
             _resume_answered(root, state)
             if stop.exists():
@@ -829,8 +888,10 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                         epic.update(status="escalated", reason=f"worktree setup failed: {exc}", finished_at=now_iso())
                         log(root, "escalated", epic=epic_id, reason=epic["reason"])
                         continue
+                    resumed = bool(epic.pop("resumed", False))
                     if epic["status"] == "pending":
-                        epic["attempts"] += 1
+                        if not resumed or not epic["attempts"]:
+                            epic["attempts"] += 1
                         epic["started_at"] = epic["started_at"] or now_iso()
                     epic["status"] = "running"
                     # Onboarding brief, regenerated at every launch so it shows who is
@@ -838,15 +899,21 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                     team.write_epic_context(root, Path(epic["worktree"]), state, epic_id)
                     reserved[epic_id] = cost
                     running[pool.submit(pipe_runner, root, dict(epic, _run=run_id(state)), config, integration)] = epic_id
-                    log(root, "start", epic=epic_id, attempt=epic["attempts"], worktree=epic["worktree"])
+                    log(root, "start", epic=epic_id, attempt=epic["attempts"], worktree=epic["worktree"],
+                        **({"resumed": True} if resumed else {}))
                 save_state(root, state)
             if halted and halted != state.get("halted"):
                 state["halted"] = halted
                 log(root, "halt", reason=halted)
                 save_state(root, state)
             if not running:
+                if _triaging(state):
+                    save_state(root, state)
+                    time.sleep(TRIAGE_POLL_SECONDS)  # waiting for the conductor's decision
+                    continue
                 break
-            done, _ = wait(list(running), timeout=60, return_when=FIRST_COMPLETED)
+            done, _ = wait(list(running), timeout=TRIAGE_POLL_SECONDS if _triaging(state) else 60,
+                           return_when=FIRST_COMPLETED)
             for future in done:
                 epic_id = running.pop(future)
                 reserved.pop(epic_id, None)
@@ -904,19 +971,75 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
         epic.update(status="awaiting-human", reason=pipe.get("reason", ""))
         log(root, "question", epic=epic["id"], reason=epic["reason"])
         return
+    detail = outcome.get("detail") or ""
     if pipe_status in ("failed", "escalated"):
-        epic.update(status=pipe_status, reason=pipe.get("reason", ""), finished_at=now_iso())
+        kind, reason = f"gate-{pipe_status}", pipe.get("reason", "")
     elif outcome.get("timed_out"):
-        epic.update(status="failed", reason=f"pipe timeout ({config['pipe']['timeout_minutes']} min)", finished_at=now_iso())
+        kind, reason = "timeout", f"pipe timeout ({config['pipe']['timeout_minutes']} min)"
     elif outcome.get("run_status") == "paused":
-        epic.update(status="escalated", reason="pipe workflow paused for input; resume it in the worktree", finished_at=now_iso())
-    elif epic["attempts"] < config["pipe"]["max_attempts"]:
-        epic.update(status="pending", reason=f"retrying after: {outcome.get('error', 'pipe exited early')}")
-        log(root, "retry", epic=epic["id"], attempt=epic["attempts"])
-        return
+        kind, reason = "paused", "pipe workflow paused for input"
     else:
-        epic.update(status="failed", reason=outcome.get("error") or "pipe exited without a gate decision", finished_at=now_iso())
-    log(root, epic["status"], epic=epic["id"], reason=epic["reason"])
+        error = outcome.get("error") or "pipe exited without a gate decision"
+        kind = conductor.classify(error, detail)
+        reason = (f"step {outcome['step']} failed: {error}" if outcome.get("step") else error)
+    _open_triage(root, epic, kind, reason, detail, outcome.get("step") or "")
+
+
+def _open_triage(root: Path, epic: dict[str, Any], kind: str, reason: str, detail: str, step: str) -> None:
+    """A failed attempt waits for the conductor's decision; its dependents wait too."""
+    record = {"attempt": epic["attempts"], "kind": kind, "step": step, "reason": reason, "since": time.time()}
+    epic.update(status="triage", reason=reason, triage=record)
+    conductor.open_triage(root, epic, {**record, "detail": detail})
+    log(root, "attempt-failed", epic=epic["id"], attempt=epic["attempts"], kind=kind, step=step, reason=reason,
+        detail=detail)
+
+
+def _reopen_pipe(epic: dict[str, Any], config: dict[str, Any], why: str) -> bool:
+    """Re-open an ended pipe with a fresh iteration allowance. True when a pipe exists."""
+    pipe_file = Path(epic["worktree"]) / ".specify" / "autopilot" / "pipes" / Path(epic["feature_dir"]).name / "pipe.json"
+    pipe = read_json(pipe_file)
+    if pipe and pipe.get("status") in LOOP_END:
+        # The marker stops stuck-detection comparing against old failures.
+        pipe.update(status="running", reason=why, max_iterations=pipe["iteration"] + config["pipe"]["max_iterations"])
+        pipe.setdefault("history", []).append({"reset": True, "at": now_iso()})
+        write_json(pipe_file, pipe)
+    return pipe is not None
+
+
+def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], now: float | None = None) -> bool:
+    """Apply the conductor's decision on each failed attempt, or the fixed policy when none comes.
+
+    True when an epic left triage.
+    """
+    now = time.time() if now is None else now
+    changed = False
+    for epic in state["epics"].values():
+        if epic["status"] != "triage":
+            continue
+        record = epic.get("triage") or {}
+        decision = conductor.take_decision(root, epic["id"], record.get("attempt", epic["attempts"]))
+        if decision is None:
+            waited = now - float(record.get("since", now))
+            if conductor.is_live(root, now) and waited < config["conductor"]["decide_minutes"] * 60:
+                continue  # the conductor session is open: let it decide
+            action, note = conductor.policy(record.get("kind", "infra"), epic["attempts"], config["pipe"]["max_attempts"])
+            decision = {"action": action, "note": note, "by": "policy"}
+        action, note, by = decision["action"], decision.get("note", ""), decision.get("by", "conductor")
+        if action == "retry" and epic["attempts"] >= config["pipe"]["max_attempts"]:
+            action, note = "give-up", f"{note} (no attempts left: pipe.max_attempts is {config['pipe']['max_attempts']})"
+        conductor.close_triage(root, epic["id"])
+        epic.pop("triage", None)
+        changed = True
+        if action == "retry":
+            # A new workflow run from the first missing artifact: resuming would replay the failed step as it was.
+            epic.update(status="pending", reason=f"retrying: {note}", fresh_build=True)
+            _reopen_pipe(epic, config, "retried by the conductor")
+            log(root, "retry", epic=epic["id"], attempt=epic["attempts"] + 1, by=by, note=note)
+            continue
+        status = "failed" if action == "give-up" else "escalated"
+        epic.update(status=status, reason=f"{epic.get('reason', '')}; {note}".strip("; "), finished_at=now_iso())
+        log(root, status, epic=epic["id"], reason=epic["reason"], by=by, note=note)
+    return changed
 
 
 # ── status, report, land, reset ──────────────────────────────────────────────
@@ -962,10 +1085,57 @@ def run_status(root: Path) -> dict[str, Any]:
         "drive_pid": owner["pid"] if owner else None,
         "stop_requested": stop_file(root).exists(),
         "questions_for_human": questions,
+        # The conductor's work: failed attempts to decide on, developer questions to answer.
+        "triage": [{k: v for k, v in t.items() if k != "detail"} for t in conductor.triage_items(root, state)],
+        # Only epics at work: a failed or merged epic's leftover question never gets an answer.
+        "questions_for_conductor": [q for q in conductor.open_questions(checkouts(root))
+                                    if q["epic"] is None or state["epics"].get(q["epic"], {}).get("status") == "running"],
+        "conductor_live": conductor.is_live(root),
         **summary,
-        "recent_events": [json.loads(line) for line in recent if line.strip()],
+        "recent_events": [_brief(json.loads(line)) for line in recent if line.strip()],
         "chat": _chat_health(root),
     }
+
+
+def _brief(event: Any) -> Any:
+    return {k: v for k, v in event.items() if k != "detail"} if isinstance(event, dict) else event
+
+
+def watch(root: Path, timeout: float = 540, poll: float = 15) -> dict[str, Any]:
+    """The conductor's loop step: keep the session marked open, return when something needs it.
+
+    Returns at once when a failed attempt waits for a decision, a developer
+    question waits for an answer, a question waits for the product owner, or the
+    stage is no longer ``driving``; otherwise after ``timeout`` seconds with the
+    events since the last look.
+    """
+    deadline = time.time() + timeout
+    while True:
+        conductor.heartbeat(root)
+        status = run_status(root)
+        # Only what still waits on the conductor: not a decided triage item, not an owner question already shown.
+        undecided = [t for t in status.get("triage", []) if not t.get("decided")]
+        owner_ids = {q["id"] for q in status.get("questions_for_human", [])}
+        new_owner = owner_ids - conductor.seen_owner_questions(root)
+        needs = bool(undecided or status.get("questions_for_conductor") or new_owner)
+        if needs or status["stage"] != "driving" or time.time() >= deadline:
+            conductor.mark_owner_questions_seen(root, owner_ids)
+            events = conductor.new_events(root)
+            state = read_json_lenient(ensure_state_dir(root) / "state.json")
+            return {
+                "stage": status["stage"], "run_id": status.get("run_id"),
+                "needs_you": needs,
+                # With the developer's own explanation (``detail``): what the conductor diagnoses from.
+                "triage": conductor.triage_items(root, state if isinstance(state, dict) else None),
+                "questions_for_conductor": status.get("questions_for_conductor", []),
+                "questions_for_human": status.get("questions_for_human", []),
+                "counts": status.get("counts", {}),
+                "events": events,  # at most 40; the rest come with the next call
+                "next": "decide each triage item, answer each question, then run `conductor watch` again"
+                        if needs else ("run `conductor watch` again" if status["stage"] == "driving"
+                                       else "the drive is not running: act on the stage (run Step 1)"),
+            }
+        time.sleep(min(poll, max(0.0, deadline - time.time())))
 
 
 def _chat_health(root: Path) -> dict[str, Any]:
@@ -1160,17 +1330,10 @@ def reset_epic(root: Path, config: dict[str, Any], epic_id: str) -> tuple[int, d
             targets.append(candidate)
     for target in targets:
         epic = state["epics"][target]
-        pipe_file = Path(epic["worktree"]) / ".specify" / "autopilot" / "pipes" / Path(epic["feature_dir"]).name / "pipe.json"
-        pipe = read_json(pipe_file)
-        if pipe and pipe.get("status") in LOOP_END:
-            # Re-open the pipe with a fresh iteration allowance on top of what it
-            # used; the marker stops stuck-detection comparing against old failures.
-            pipe.update(status="running", reason="reset by human",
-                        max_iterations=pipe["iteration"] + config["pipe"]["max_iterations"])
-            pipe.setdefault("history", []).append({"reset": True, "at": now_iso()})
-            write_json(pipe_file, pipe)
-        epic.update(status="pending", reason="reset by human", attempts=0, finished_at=None,
-                    fresh_build=pipe is not None)
+        has_pipe = _reopen_pipe(epic, config, "reset by human")
+        conductor.close_triage(root, target)
+        epic.pop("triage", None)
+        epic.update(status="pending", reason="reset by human", attempts=0, finished_at=None, fresh_build=has_pipe)
     reset = targets
     state.pop("halted", None)
     save_state(root, state)
