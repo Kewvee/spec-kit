@@ -2,6 +2,37 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.5] - 2026-12-02
+
+> **Experimental.** Personal fork release. The conductor flow is tested with fake pipes and an in-memory chat app, not in a live run.
+
+### Added
+
+- **The conductor leads the team while it works.** The agent session that planned the run (`/speckit.autopilot.run`) is the conductor. Its instructions now carry standing orders: get the work merged and verified, diagnose before deciding, tell the team why, and bring the product owner in only for product decisions.
+  - **Watching:** `autopilot.py conductor watch` marks the session open and returns as soon as something needs it.
+  - **Questions:** while the session is open, a developer's question waits for its answer (`conductor answer`, up to `conductor.answer_minutes`, default 10). The headless conductor answers only what is left.
+  - **Failed attempts:** a failed attempt goes to `triage` and waits for the conductor's decision (`conductor decide <EPIC> retry|give-up|escalate --note …`, up to `conductor.decide_minutes`, default 15). Guidance posted with `conductor say --epic` reaches the next attempt through `thread.md`.
+  - **Fixed policy:** with no session open, or once the time is up, a fixed policy decides. It retries an infrastructure failure while attempts are left, escalates a permission problem, and keeps a gate failure as it is.
+  - **Status:** `status` reports `triage`, `questions_for_conductor` and `conductor_live`.
+- **`run.agent_permission_mode`** (default `auto`) is passed to the unattended Claude Code agents as `--permission-mode`. In `claude -p` nobody can approve a file write, so without a mode the developers stopped without writing anything. An operator's own `--permission-mode` in `SPECKIT_INTEGRATION_CLAUDE_EXTRA_ARGS` wins.
+- `epics.json` takes a top-level `title`: what the team will deliver. It names the run's thread in the team chat.
+
+### Changed
+
+- **Voices in the team chat.**
+  - The run thread is started by the **Conductor** and named after what the team delivers, with the run ID in its status line.
+  - Each epic thread is started by its developer (**Developer E1**), who says what it will build, what it builds on and what it provides.
+  - A failed attempt is reported by the developer in its own words: the failing step and the agent's explanation, cleaned of secrets and paths.
+  - The conductor posts its answers, decisions (retry, give up, needs you), merges and reports.
+  - "Team lead", "lead" and "autopilot" are now all the Conductor, also in existing journals.
+- **Dependents wait instead of being blocked** while their dependency is retried or waits for the conductor. They are blocked only when it is given up or escalated, and a reset of it resets them too.
+- `pipe.max_attempts` defaults to 3 (was 1). It counts failed attempts only: resuming after the product owner's answer does not use one. A retry starts a fresh workflow run from the first missing artifact, instead of resuming and replaying the failed step. After a gate failure, a retry also gets a fresh iteration allowance.
+- The `autopilot-epic` workflow is 1.1.0: its consult steps may wait up to an hour for the conductor. Re-add it in existing projects (`specify workflow add autopilot-epic`).
+
+### Fixed
+
+- A failed epic said only "Shell command exited with code 1." Now the failing step and the developer's own explanation are recorded, posted to the epic's thread and shown to the conductor.
+
 ## [1.4.5-autopilot.4] - 2026-11-30
 
 > **Experimental.** Personal fork release. OpenBao and the chat connectors are tested against fake HTTP only, not against a live OpenBao, Slack workspace or Discord server.

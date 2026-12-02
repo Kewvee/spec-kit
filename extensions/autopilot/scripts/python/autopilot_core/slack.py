@@ -28,7 +28,8 @@ API = "https://slack.com/api/"
 FATAL = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired", "missing_scope",
          "channel_not_found", "not_in_channel", "is_archived", "no_permission", "ekm_access_denied"}
 AUTH = {"invalid_auth", "not_authed", "token_revoked", "token_expired"}  # the token itself is bad
-ICONS = {"lead": ":compass:", "reviewer": ":mag:", "autopilot": ":robot_face:"}
+# By display name (see connector.display_name); developers get the hammer and wrench.
+ICONS = {"Conductor": ":compass:", "Reviewer": ":mag:"}
 MAX_TEXT = 3500
 # Message subtypes that are still a person (or our bot) speaking: a reply also
 # sent to the channel, a message with a file. Joins, edits and deletions are not.
@@ -114,8 +115,10 @@ class SlackConnector:
 
     def open_thread(self, title: str, status: str, tags: list[str], first: Out) -> str:
         header = self._call("chat.postMessage", {
-            "channel": self.channel, "text": self._header(title, status), "username": "autopilot",
-            "icon_emoji": ICONS["autopilot"], "unfurl_links": False,
+            # The thread is started by whoever speaks first in it: the conductor for a run,
+            # the epic's developer for an epic.
+            "channel": self.channel, "text": self._header(title, status), "username": first.author,
+            "icon_emoji": ICONS.get(first.author, ":hammer_and_wrench:"), "unfurl_links": False,
             "metadata": {"event_type": "speckit_autopilot", "event_payload": {**first.meta, "kind": "thread"}},
         })
         thread = str(header["ts"])

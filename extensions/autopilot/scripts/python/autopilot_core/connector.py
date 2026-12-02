@@ -30,13 +30,17 @@ PROVIDERS = ("slack", "discord")
 # Status tags the bridge applies (Discord forum tags; Slack shows them in the header).
 TAG_NAMES = ("run", "epic", "pending", "running", "needs-owner", "merged", "failed", "blocked", "landed")
 SECRETS_DIR = Path("~/.config/specify/autopilot")
-DISPLAY = {"lead": "lead", "reviewer": "reviewer", "autopilot": "autopilot", "owner": "owner (via agent chat)"}
+# Speaker names in the chat app. The conductor's older names ("lead", "autopilot") map to it.
+DISPLAY = {"conductor": "Conductor", "lead": "Conductor", "autopilot": "Conductor", "reviewer": "Reviewer",
+           "owner": "Product owner (via agent chat)"}
 
 # (method, url, headers, body) -> (status, headers, body)
 Http = Callable[[str, str, dict[str, str], bytes | None], tuple[int, dict[str, str], bytes]]
 
 
 def display_name(author: str) -> str:
+    if author.startswith("dev-"):
+        return f"Developer {author[4:]}"
     return DISPLAY.get(author, author)
 
 

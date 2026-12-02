@@ -35,7 +35,7 @@ These come from the autopilot's design and decide most of its behavior:
 | Role | Who | Does |
 | --- | --- | --- |
 | Product owner | You | Approve the plan and the team handbook (gate 1) and the final merge (gate 2); answer product questions |
-| Team lead | The chat agent (`/speckit.autopilot.run`), plus headless `/speckit.autopilot.lead` while pipes run | Plan epics, write the team handbook, answer developers' questions, keep decisions consistent |
+| Conductor | The agent session that runs `/speckit.autopilot.run`. When that session is closed: the headless `/speckit.autopilot.lead` and a fixed policy | Plan epics and write the team handbook. While the team works: answer developers' questions, decide what happens after each failed attempt, keep decisions consistent |
 | Developers | One unattended pipe per epic | Specify, plan and build their epic within the handbook and the decisions |
 | Code reviewer | `/speckit.autopilot.review`, a separate agent | Judge each epic's diff against its spec, the handbook and the decisions |
 | CI | The gate (plain code) | Tests, lint, types, traced acceptance scenarios, completed tasks |
@@ -43,19 +43,34 @@ These come from the autopilot's design and decide most of its behavior:
 
 **What every developer reads before every step** (`.specify/autopilot/context/` in its worktree):
 
-- `program.md`, the **team handbook** the lead writes at planning time: product, architecture, conventions, the shared contracts between epics, glossary, ground rules. You review it at gate 1.
-- `epic-context.md`, an **onboarding brief** the scheduler generates in code at every launch: the epic itself, what its dependencies already built (and what they `provide`), which teammates are working in parallel and on which files, which epics wait on this one and what they need, the files this epic owns, and how to ask the lead.
+- `program.md`, the **team handbook** the conductor writes at planning time: product, architecture, conventions, the shared contracts between epics, glossary, ground rules. You review it at gate 1.
+- `epic-context.md`, an **onboarding brief** the scheduler generates in code at every launch: the epic itself, what its dependencies already built (and what they `provide`), which teammates are working in parallel and on which files, which epics wait on this one and what they need, the files this epic owns, and how to ask the conductor.
 - `decisions.md`, the team's **decision log**: every answer given so far that binds this epic (program-wide answers, plus answers scoped to this epic).
 
 **Asking before guessing.** Small choices a developer decides and records as assumptions. When a wrong guess would be costly (a contract another epic uses, the data model, public behavior, security, requirements that seem to conflict) it writes a question file and carries on with other work. An unresolved `[NEEDS CLARIFICATION]` marker in a spec becomes a question too.
 
 After specify, after design, and in every build iteration, a `consult → lead → record` trio runs:
 
-1. `consult` (code) files new questions and answers repeats straight from the decision log.
-2. The **team lead** agent answers from the handbook, requirements, constitution and earlier decisions, or marks the question `needs_human` when it is a product decision (scope, conflicting requirements, security or legal, cost). It is read-only, enforced by the same tree fingerprint as the reviewer.
-3. `record` (code) publishes each answer to the decision log and hands it back: as an edit replacing the spec marker (every occurrence), or as a `Team Decisions` task for the next `implement`. Answers the lead marks `applies_to: epic` bind only that epic. When two developers asked the same question in parallel, the first answer published wins and the other developer gets that decision instead of a contradicting one. The next step already sees the new decisions.
+1. `consult` (code) files new questions and answers repeats straight from the decision log. While the conductor's session is open, it waits up to `conductor.answer_minutes` for the conductor to answer.
+2. The **headless conductor** answers whatever is still open: from the handbook, requirements, constitution and earlier decisions. It marks a question `needs_human` when it is a product decision (scope, conflicting requirements, security or legal, cost). It is read-only, enforced by the same tree fingerprint as the reviewer.
+3. `record` (code) publishes each answer to the decision log and hands it back: as an edit replacing the spec marker (every occurrence), or as a `Team Decisions` task for the next `implement`. Answers marked `applies_to: epic` bind only that epic. When two developers asked the same question in parallel, the first answer published wins and the other developer gets that decision instead of a contradicting one. The next step already sees the new decisions.
 
-A question for you pauses **only that developer** (`awaiting-human`). Its slot frees and the rest of the team keeps working. `/speckit.autopilot.run` presents the question with options and the lead's recommendation; your answer becomes a decision, and the drive resumes that epic where it left off. Caps: `pipe.max_questions` per epic (more means the epic is under-specified and is escalated), and a question the lead fails to answer twice goes to you.
+A question for you pauses **only that developer** (`awaiting-human`). Its slot frees and the rest of the team keeps working. `/speckit.autopilot.run` presents the question with options and the conductor's recommendation; your answer becomes a decision, and the drive resumes that epic where it left off. Caps: `pipe.max_questions` per epic (more means the epic is under-specified and is escalated), and a question the headless conductor fails to answer twice goes to you.
+
+**When an attempt fails.** The epic goes to `triage` and waits for the conductor's decision. Epics that build on it wait too; they are not blocked. The developer posts what went wrong in its own words: the failing step and its explanation. The conductor diagnoses the failure and runs `autopilot.py conductor decide <EPIC> retry|give-up|escalate --note "…"`. A retry can come with guidance (`conductor say --epic <EPIC>`), which the next attempt reads in `thread.md`. A retry starts a fresh workflow run from the first missing artifact; after a gate failure it also gets a fresh iteration allowance. Dependents are blocked only when the epic is given up or escalated, and resetting it later resets them too.
+
+With no conductor session open, or after `conductor.decide_minutes` without a decision, a fixed policy decides:
+- retry an infrastructure failure or a timeout while attempts are left (`pipe.max_attempts`, default 3);
+- escalate a permission problem, because retrying cannot fix it;
+- keep a gate failure or escalation as it is.
+
+**Permissions for unattended agents.** Developers, the reviewer and the headless conductor run as `claude -p`, which cannot ask anyone for approval. In Claude Code's default mode every file write is therefore refused, and the developer stops without a result. `run.agent_permission_mode` (default `auto`) passes `--permission-mode` to them:
+- `auto` lets Claude Code's safety classifier approve normal work (edits, tests, git in the worktree) and block risky actions;
+- `acceptEdits` allows edits only, so shell commands need allow rules in `.claude/settings.json`;
+- `bypassPermissions` turns every check off: only in a sandbox;
+- `""` leaves it to the project's own Claude Code settings.
+
+An operator's own `--permission-mode` in `SPECKIT_INTEGRATION_CLAUDE_EXTRA_ARGS` wins.
 
 ## Commands
 
@@ -74,7 +89,7 @@ Used internally, and also callable on their own:
 | Command | Called by | Purpose |
 | --- | --- | --- |
 | `/speckit.autopilot.epics` | `run` | Plan epics as a dependency DAG and write the team handbook |
-| `/speckit.autopilot.lead` | each pipe | Team lead: answer a developer's questions or hand product questions to you |
+| `/speckit.autopilot.lead` | each pipe | Headless conductor: answer a developer's questions or hand product questions to you |
 | `/speckit.autopilot.review` | each pipe | Independent review of one epic's diff; writes a JSON verdict |
 
 Core commands used by each pipe: `/speckit.specify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement`, `/speckit.converge`.
@@ -137,7 +152,7 @@ To halt new work: `/speckit.autopilot.run stop` (running pipes finish). To check
 
 ## Team chat (Slack or Discord)
 
-The team's conversation can be followed and steered from one chat app. Each run has a thread, and so does each epic. The epic threads carry the developer's questions, the lead's answers, gate and review results, decisions and merges. You reply there instead of in the agent chat. Set it up with `/speckit.autopilot.chat connect slack` (or `discord`).
+The team's conversation can be followed and steered from one chat app. Each run has a thread, and so does each epic. The run thread is started by the **Conductor** and named after what the team will deliver (`epics.json`'s `title`). Each epic thread is started by its developer (**Developer E1**), who says what it will build and reports failures in its own words. The **Conductor** posts its answers, decisions (retry, give up, needs you) and merges. You reply there instead of in the agent chat. Set it up with `/speckit.autopilot.chat connect slack` (or `discord`).
 
 ```text
  developer / lead / reviewer / gate ──append──► journal (.specify/autopilot/threads/*.jsonl, local)
@@ -277,7 +292,7 @@ Every agent step first reads the team context (handbook, brief, decisions).
 | Step | Kind | What happens |
 | --- | --- | --- |
 | `specify` | agent | Writes `spec.md` from the brief, fitting the handbook; leaves a `[NEEDS CLARIFICATION]` marker only for a costly question |
-| `consult → lead → record` | code, agent, code | Spec questions answered by the team lead and written into the spec (or sent to you) |
+| `consult → lead → record` | code, agent, code | Spec questions answered by the conductor and written into the spec (or sent to you) |
 | `check-spec` | code | Stops the pipe on a spec still waiting for you, a user story without acceptance scenarios, or a project with no gate checks configured; derives scenario IDs |
 | `plan`, `tasks` | agent | Plan within the handbook's architecture and contracts; tasks are told the scenario IDs and that tests are required |
 | `consult → lead → record` | code, agent, code | Design questions answered before any code is written |
@@ -296,7 +311,7 @@ All must pass for the pipe to reach review:
 | Check | Passes when |
 | --- | --- |
 | `spec-clarity` | `spec.md` has no `[NEEDS CLARIFICATION` marker |
-| `open-questions` | no blocking question to the lead is still unanswered |
+| `open-questions` | no blocking question to the conductor is still unanswered |
 | `tasks-complete` | `tasks.md` has no unchecked task, so the last converge pass appended nothing |
 | each `gate.checks` entry | the command exits 0 |
 | `acceptance-coverage` | every acceptance scenario ID appears in a test file (and `scenario_command`, when set, passes per scenario) |
@@ -352,9 +367,10 @@ Use `run.reviewer_model` (or the workflow's `reviewer_model` input) to review wi
 | Repeated identical failure | `pipe.stuck_after` | Pipe escalates |
 | Wall time per epic | `pipe.timeout_minutes` | The pipe's whole process tree (agent CLIs, checks) is killed and the epic fails |
 | Wall time per run | `run.timeout_minutes` | No new pipe starts; running pipes finish |
-| Cost ceiling | `run.max_agent_calls` | A pipe reserves its worst case (`5 + 4 × max_iterations` agent calls, including the lead's consults) before starting. A pipe that would not fit waits while others run (they may use less than they reserved); the run halts only when nothing running can free budget. Every attempt is charged, including crashed ones |
+| Cost ceiling | `run.max_agent_calls` | A pipe reserves its worst case (`5 + 4 × max_iterations` agent calls, including the conductor's consults) before starting. A pipe that would not fit waits while others run (they may use less than they reserved); the run halts only when nothing running can free budget. Every attempt is charged, including crashed ones |
 | Parallelism | `run.max_parallel` | Concurrent pipes |
-| Infrastructure retries | `pipe.max_attempts` | Re-launch after an agent CLI crash (not after a gate failure) |
+| Attempts per epic | `pipe.max_attempts` (default 3) | After a failed attempt the conductor (or the fixed policy) decides: retry, give up, or hand it to you |
+| Conductor wait | `conductor.answer_minutes`, `conductor.decide_minutes` | How long developers wait for the open conductor session before the headless conductor or the fixed policy takes over |
 | Emergency stop | `/speckit.autopilot.run stop` | No new pipe starts; running pipes finish |
 
 The agent-call budget is a proxy for cost: integration CLIs do not report spend uniformly. Set it from the price of a typical agent call on your integration.

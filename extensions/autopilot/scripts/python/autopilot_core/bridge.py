@@ -37,12 +37,13 @@ from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, disp
 from .util import LockHeld, ensure_state_dir, now_iso, read_json_lenient, write_json
 
 CLI = Path(__file__).resolve().parents[1] / "autopilot.py"
+CONDUCTOR = "conductor"
 EPIC_TAGS = {
-    "pending": "pending", "running": "running", "passed": "running", "awaiting-human": "needs-owner",
+    "pending": "pending", "running": "running", "triage": "running", "passed": "running", "awaiting-human": "needs-owner",
     "merged": "merged", "failed": "failed", "escalated": "needs-owner", "blocked": "blocked",
 }
 EPIC_LINES = {
-    "pending": "⚪ waiting to start", "running": "🟡 in progress", "passed": "🟡 passed, merging",
+    "pending": "⚪ waiting to start", "running": "🟡 in progress", "triage": "🟠 attempt failed, conductor deciding", "passed": "🟡 passed, merging",
     "awaiting-human": "🔵 waiting for the product owner", "merged": "🟢 merged", "failed": "🔴 failed",
     "escalated": "🟠 needs a human", "blocked": "⚫ blocked by a dependency",
 }
@@ -390,13 +391,14 @@ class Bridge:
             run = driver.run_id(state)
             if key == chat.run_thread(run):
                 tag, line = RUN_LINES.get(self._run_stage(), ("running", "🟡 running"))
-                return f"Run {run}", line, ["run", tag]
+                return driver.run_title(self.root, state), f"{line} · run {run}", ["run", tag]
             for epic in state["epics"].values():
                 if key == chat.epic_thread(run, epic["id"]):
-                    return (f"{epic['id']} · {epic['title']} ({run})", EPIC_LINES.get(epic["status"], epic["status"]),
+                    return (f"{epic['id']} · {epic['title']}",
+                            f"{EPIC_LINES.get(epic['status'], epic['status'])} · run {run}",
                             ["epic", EPIC_TAGS.get(epic["status"], "running")])
         if key.startswith("run-"):
-            return f"Run {key[4:]}", "archived", ["run"]
+            return f"Autopilot run {key[4:]}", "archived", ["run"]
         return key, "", ["epic"]
 
     # ── health ───────────────────────────────────────────────────────────
@@ -418,6 +420,24 @@ class Bridge:
 
 
 # ── rendering ────────────────────────────────────────────────────────────────
+
+
+def public_block(root: Path, text: Any, limit: int = 1500) -> str:
+    """Like :func:`public_text`, keeping line breaks (an agent's own explanation).
+
+    Secrets are masked over the whole text first: a key block or a
+    ``password:`` with its value on the next line spans lines.
+    """
+    raw = str(text or "")
+    for pattern, replacement in SECRET_PATTERNS:
+        raw = re.compile(pattern.pattern, pattern.flags | re.DOTALL).sub(replacement, raw)
+    lines = [public_text(root, line, limit) for line in raw.splitlines()]
+    kept: list[str] = []
+    for line in lines:
+        if line or (kept and kept[-1]):
+            kept.append(line)
+    clean = "\n".join(kept).strip()
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
 def public_text(root: Path, text: Any, limit: int = 200) -> str:
@@ -448,7 +468,7 @@ def _digest(messages: list[dict[str, Any]]) -> dict[str, Any]:
         first = " ".join(message["text"].split())[:200]
         lines.append(f"• {chat.author_label(message['author'])}: {first}")
     last = messages[-1]
-    return {**last, "author": "autopilot", "kind": "event", "text": "\n".join(lines),
+    return {**last, "author": CONDUCTOR, "kind": "event", "text": "\n".join(lines),
             "mention_owner": any(m.get("mention_owner") for m in messages)}
 
 
@@ -486,61 +506,135 @@ def _message(thread: str, author: str, text: str, kind: str = "event", mention: 
 
 
 def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], event: dict[str, Any]) -> list[dict[str, Any]]:
-    """Scheduler events (``log.jsonl``) as journal messages."""
+    """Scheduler events (``log.jsonl``) as journal messages.
+
+    The conductor speaks in the run thread and for decisions; each epic's
+    developer (``dev-<EPIC>``) opens and reports in its own thread.
+    """
     run = driver.run_id(state)
     name = event.get("event")
     epic_id = event.get("epic")
     epic = state["epics"].get(epic_id) if epic_id else None
     run_key = chat.run_thread(run)
     epic_key = chat.epic_thread(run, epic_id) if epic else ""
+    dev = f"dev-{epic_id}"
     reason = public_text(root, event.get("reason", ""), 300)  # may hold pipe stderr: never post it raw
+    note = public_text(root, event.get("note", ""), 600)
     meta = {"run": run, "event": name, "epic": epic_id}
     if name == "planned" and event.get("run") == run:
-        return [_message(run_key, "lead", plan_text(config, state), "plan", True, **meta)]
+        return [_message(run_key, CONDUCTOR, plan_text(config, state, root), "plan", True, **meta)]
     if name in ("approved", "rejected"):
         via = event.get("via", "")
         text = f"The {event.get('gate')} was {name} by the product owner" + (f" ({via})." if via else ".")
-        return [_message(run_key, "autopilot", text, "approval", **meta)]
+        return [_message(run_key, CONDUCTOR, text, "approval", **meta)]
     if name == "drive":
-        return [_message(run_key, "autopilot", f"The team is working: {event.get('epics')} epic(s), up to "
-                         f"{event.get('max_parallel')} at a time.", **meta)]
+        return [_message(run_key, CONDUCTOR, f"The team is starting: {event.get('epics')} epic(s), up to "
+                         f"{event.get('max_parallel')} at a time. Each developer opens a thread for their epic; "
+                         "I decide what happens when an attempt fails and answer the developers' questions.", **meta)]
     if name == "halt":
-        return [_message(run_key, "autopilot", f"No new epics start: {reason}.", mention=True, **meta)]
+        return [_message(run_key, CONDUCTOR, f"No new epics start: {reason}.", mention=True, **meta)]
     if name == "resumed":
-        return [_message(run_key, "autopilot", "The stop was withdrawn; epics start again.", **meta)]
+        return [_message(run_key, CONDUCTOR, "The stop was withdrawn; epics start again.", **meta)]
     if name == "drive-finished":
-        return [_message(run_key, "autopilot", report_text(root, state), "report", True, **meta)]
+        return [_message(run_key, CONDUCTOR, report_text(root, state), "report", True, **meta)]
     if name == "landed":
-        return [_message(run_key, "autopilot", f"Landed on `{state['base_branch']}` at `{str(event.get('commit'))[:12]}`.",
+        return [_message(run_key, CONDUCTOR, f"Landed on `{state['base_branch']}` at `{str(event.get('commit'))[:12]}`.",
                          **meta)]
     if not epic:
         return []
+    label = f"{epic_id} ({epic['title']})"
     if name == "start":
-        return [_message(epic_key, "autopilot", f"Started (attempt {event.get('attempt')}).", **meta)]
+        attempt = event.get("attempt") or 1
+        if event.get("resumed"):
+            return [_message(epic_key, dev, "Resuming with the product owner's answer.", **meta)]
+        if attempt == 1:
+            return [_message(epic_key, dev, intro_text(epic, state), **meta)]
+        return [_message(epic_key, dev, f"Starting attempt {attempt}. I read this thread first, so I know what "
+                         "went wrong last time.", **meta)]
     if name == "passed":
-        return [_message(epic_key, "autopilot", f"Gate and independent review passed after "
-                         f"{event.get('iterations')} iteration(s). Merging.", **meta)]
+        return [_message(epic_key, dev, f"✅ The gate and the independent review passed after "
+                         f"{event.get('iterations')} iteration(s). Handing it over to be merged.", **meta)]
     if name == "merged":
-        return [_message(epic_key, "autopilot", f"Merged into the integration branch: {reason}.", **meta),
-                _message(run_key, "autopilot", f"{epic_id} ({epic['title']}) merged.", **meta)]
-    if name in ("failed", "escalated", "blocked"):
-        verb = {"failed": "failed", "escalated": "needs a human", "blocked": "is blocked"}[name]
-        return [_message(epic_key, "autopilot", f"This epic {verb}: {reason}", mention=name != "blocked", **meta),
-                _message(run_key, "autopilot", f"{epic_id} ({epic['title']}) {verb}: {reason[:200]}", **meta)]
-    if name == "question":
-        return [_message(run_key, "autopilot", f"{epic_id} waits for a product decision; see its thread.", **meta)]
-    if name == "answered":
-        return [_message(epic_key, "autopilot", "Answered by the product owner: resuming.", **meta)]
+        return [_message(epic_key, CONDUCTOR, f"🟢 Merged into the integration branch: {reason}.", **meta),
+                _message(run_key, CONDUCTOR, f"🟢 {label} merged.", **meta)]
+    if name == "attempt-failed":
+        return [_message(epic_key, dev, failure_text(root, event), **meta),
+                _message(run_key, CONDUCTOR, f"⚠️ {label}: attempt {event.get('attempt')} failed "
+                         f"({KIND_LINES.get(event.get('kind'), 'error')}). I'm deciding what to do; "
+                         "the epics that build on it wait.", **meta)]
     if name == "retry":
-        return [_message(epic_key, "autopilot", f"Restarting after an infrastructure failure (attempt "
-                         f"{event.get('attempt')}).", **meta)]
+        who = "Automatic decision" if event.get("by") == "policy" else "Decision"
+        return [_message(epic_key, CONDUCTOR, f"🔁 {who}: try again (attempt {event.get('attempt')}). {note}".rstrip(),
+                         **meta)]
+    if name in ("failed", "escalated", "blocked"):
+        if name == "blocked":
+            # Only the dependencies that ended badly, not ones still on their way.
+            deps = ", ".join(d for d in epic["depends_on"]
+                             if state["epics"].get(d, {}).get("status") in ("failed", "escalated", "blocked"))
+            text = (f"⚫ Not started: this epic builds on {deps or 'a dependency'}, which did not merge. "
+                    f"When {deps or 'it'} is fixed and reset (`reset <EPIC>`), this epic is reset with it and starts.")
+            return [_message(epic_key, CONDUCTOR, text, **meta),
+                    _message(run_key, CONDUCTOR, f"⚫ {label} waits on {deps or 'a dependency'}, which did not merge.",
+                             **meta)]
+        head = "🛑 Stopped: I'm giving up on this epic" if name == "failed" else "🙋 This epic needs you"
+        why = note or reason
+        text = f"{head}. {why}" + (f"\nLast failure: {reason}" if note and reason else "")
+        if event.get("by") == "policy":
+            text += "\n_(Decided by the fixed policy: no conductor session was open.)_"
+        return [_message(epic_key, CONDUCTOR, text, mention=True, **meta),
+                _message(run_key, CONDUCTOR, f"{'🛑' if name == 'failed' else '🙋'} {label} "
+                         f"{'failed' if name == 'failed' else 'needs you'}: {why[:200]}", **meta)]
+    if name == "question":
+        return [_message(run_key, CONDUCTOR, f"{epic_id} waits for a product decision; see its thread.", **meta)]
+    if name == "answered":
+        return [_message(epic_key, CONDUCTOR, "Answered by the product owner: the developer resumes.", **meta)]
     return []
 
 
-def plan_text(config: dict[str, Any], state: dict[str, Any]) -> str:
+KIND_LINES = {
+    "infra": "the agent stopped without a result", "permissions": "the agent was not allowed to write files",
+    "timeout": "it ran out of time", "paused": "the workflow paused", "gate-failed": "the gate failed it",
+    "gate-escalated": "the gate handed it to a human",
+}
+
+
+def intro_text(epic: dict[str, Any], state: dict[str, Any]) -> str:
+    """The developer's first message in its epic's thread: what it will build."""
+    paragraphs = [p.strip() for p in str(epic.get("brief", "")).split("\n\n") if p.strip()]
+    goal = " ".join(paragraphs[1].split()) if len(paragraphs) > 1 else ""
+    if len(goal) > 400:
+        goal = goal[:399].rstrip() + "…"
+    lines = [f"👋 I'm the developer for **{epic['id']} · {epic['title']}**."]
+    if goal:
+        lines += ["", goal]
+    deps = epic.get("depends_on") or []
+    lines += ["", f"Builds on: {', '.join(deps)} (merged)." if deps else "Builds on: nothing, I start from the base branch."]
+    provides = "; ".join(epic.get("provides") or [])
+    if provides:
+        lines.append(f"Provides to the team: {provides[:300]}")
+    lines += ["", "Starting with the spec. I'll ask the conductor when a guess would be costly, and report here."]
+    return "\n".join(lines)
+
+
+def failure_text(root: Path, event: dict[str, Any]) -> str:
+    step = event.get("step")
+    lines = [f"⚠️ Attempt {event.get('attempt')} failed" + (f" at step `{step}`" if step else "") + "."]
+    lines.append(f"Reason: {public_text(root, event.get('reason', ''), 300)}")
+    detail = public_block(root, event.get("detail", ""), 1500)
+    if detail:
+        lines += ["", "What I reported:", detail]
+    if event.get("kind") == "permissions":
+        lines += ["", "I was not allowed to write files or run commands, so trying again the same way will not help."]
+    lines += ["", "Waiting for the conductor's decision."]
+    return "\n".join(lines)
+
+
+def plan_text(config: dict[str, Any], state: dict[str, Any], root: Path | None = None) -> str:
     run = driver.run_id(state)
     epics = [state["epics"][i] for i in state["order"]]
-    lines = [f"**Plan for run {run}**: {len(epics)} epic(s) on `{state['base_branch']}`.", ""]
+    title = driver.run_title(root, state) if root is not None else state.get("title") or ""
+    lines = [f"**{title}**" if title else "", f"I'm the conductor. Here is the plan (run {run}): {len(epics)} epic(s) "
+             f"on `{state['base_branch']}`, each built by its own developer.", ""]
     for epic in epics[:30]:
         deps = ", ".join(epic["depends_on"]) or "nothing"
         provides = "; ".join(epic.get("provides", []))[:160]
@@ -562,7 +656,8 @@ def report_text(root: Path, state: dict[str, Any]) -> str:
     run = driver.run_id(state)
     summary = driver.status_summary(state)
     counts = ", ".join(f"{n} {s}" for s, n in sorted(summary["counts"].items()))
-    lines = [f"**Run {run} finished**: {counts}." + (f" Halted: {summary['halted']}." if summary["halted"] else "")]
+    lines = [f"**{driver.run_title(root, state)}**: the run ({run}) finished: {counts}."
+             + (f" Halted: {summary['halted']}." if summary["halted"] else "")]
     stuck = [e for e in summary["epics"] if e["status"] in ("failed", "escalated", "blocked")]
     for epic in stuck:
         lines.append(f"• {epic['id']} {epic['status']}: {public_text(root, epic['reason'], 200)}")
@@ -724,7 +819,7 @@ def check(root: Path, config: dict[str, Any], connector: Connector | None = None
     if hello and not problems:
         try:
             ref = connector.open_thread("Autopilot connected", "", ["run"], Out(
-                author="autopilot", text="The spec-kit autopilot can post here. Threads for runs and epics will appear "
+                author=display_name(CONDUCTOR), text="The spec-kit autopilot can post here. Threads for runs and epics will appear "
                 "in this place; only the product owner's replies count.", mention_owner=True))
             report["hello"] = ref
         except ConnectorError as exc:

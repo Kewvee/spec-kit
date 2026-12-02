@@ -51,7 +51,9 @@ DEFAULTS: dict[str, Any] = {
         "max_iterations": 5,
         "stuck_after": 2,
         "timeout_minutes": 120,
-        "max_attempts": 1,
+        # Attempts per epic. After a failed attempt the conductor decides: retry,
+        # give up, or hand it to the product owner (see the conductor section).
+        "max_attempts": 3,
         # Questions one developer may raise before the epic counts as under-specified.
         "max_questions": 8,
     },
@@ -69,6 +71,12 @@ DEFAULTS: dict[str, Any] = {
         # Shell command run once in every new worktree (install dependencies).
         "setup": "",
         "integration": "",
+        # Claude Code permission mode for the unattended agents (developers,
+        # reviewer, headless conductor). Without one, every file write waits
+        # for an approval nobody gives and the agent stops. "auto" lets Claude
+        # Code's safety classifier approve normal work and block risky actions;
+        # "" leaves it to the project's own Claude Code settings.
+        "agent_permission_mode": "auto",
         "reviewer_model": "",
         "lead_model": "",
         "sync_paths": [
@@ -85,6 +93,18 @@ DEFAULTS: dict[str, Any] = {
             ".windsurf",
             ".kiro",
         ],
+    },
+    # The conductor: the agent session that planned the run decides, while it is
+    # open, what happens after a failed attempt and answers the developers'
+    # questions. When no conductor session is open, the headless conductor
+    # answers questions and a fixed policy decides on failures.
+    "conductor": {
+        # How long a developer waits for the open conductor session to answer
+        # before the headless conductor answers instead.
+        "answer_minutes": 10,
+        # How long a failed epic waits for the open conductor session's decision
+        # before the fixed policy decides.
+        "decide_minutes": 15,
     },
     # Team chat: the bridge mirrors the team's threads to one chat app and brings
     # the product owner's replies back. Secrets never go here: the bot token comes
@@ -104,6 +124,10 @@ DEFAULTS: dict[str, Any] = {
         "openbao": {"address": "", "mount": "secret", "approle_mount": "approle", "namespace": "", "ca_cert": ""},
     },
 }
+
+
+# Claude Code permission modes an unattended agent can work in. "" = the project's settings.
+PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "")
 
 
 class ConfigError(ValueError):
@@ -229,6 +253,8 @@ def _validate(config: dict[str, Any], path: Path) -> None:
         ("run", "timeout_minutes"),
         ("run", "max_agent_calls"),
         ("gate", "check_timeout_seconds"),
+        ("conductor", "answer_minutes"),
+        ("conductor", "decide_minutes"),
     ):
         value = config[section][key]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -252,11 +278,14 @@ def _validate(config: dict[str, Any], path: Path) -> None:
     if not isinstance(acceptance.get("scenario_command", ""), str):
         raise ConfigError(f"{path}: gate.acceptance.scenario_command must be a string")
     for key in ("base_branch", "integration_branch", "branch_prefix", "worktree_root", "specify_command",
-                "setup", "integration", "reviewer_model", "lead_model"):
+                "setup", "integration", "agent_permission_mode", "reviewer_model", "lead_model"):
         if not isinstance(config["run"][key], str):
             raise ConfigError(f"{path}: run.{key} must be a string")
     if not config["run"]["specify_command"].strip():
         raise ConfigError(f"{path}: run.specify_command must not be empty")
+    if config["run"]["agent_permission_mode"] not in PERMISSION_MODES:
+        raise ConfigError(f"{path}: run.agent_permission_mode must be one of "
+                          + ", ".join(repr(m) for m in PERMISSION_MODES))
     chat = config["chat"]
     if not isinstance(chat, dict) or chat.get("provider") not in ("none", "slack", "discord"):
         raise ConfigError(f"{path}: chat.provider must be none, slack or discord")

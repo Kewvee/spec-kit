@@ -14,9 +14,12 @@ Make the autopilot team's conversation visible and steerable from one chat app,
 so the product owner follows and directs the team the way they would follow a
 human team, from a phone if they like.
 
-- Every epic has a **thread**: its developer's questions, the lead's answers,
-  gate and review results, decisions, merges, and the owner's notes.
-- The run has a thread too: the plan to approve, progress, the final report to
+- Every epic has a **thread**, started by its developer ("Developer E2"): what
+  it will build, its questions, the conductor's answers and decisions, gate and
+  review results, failures in the developer's own words, merges, and the
+  owner's notes.
+- The run has a thread too, started by the **Conductor** and named after what
+  the team will deliver: the plan to approve, progress, the final report to
   approve.
 - The owner replies in those threads to answer questions, approve or reject a
   gate, stop the run, or leave guidance for an epic's developer.
@@ -28,8 +31,10 @@ human team, from a phone if they like.
 ### Non-goals (for now)
 
 - Two chat apps at once, Telegram, voice or meetings.
-- Agents chatting freely in real time. Developers and the lead are still workflow
-  steps that run, finish and exit. The thread is their memory, not a live line.
+- Agents chatting freely in real time. Developers and the headless conductor
+  are still workflow steps that run, finish and exit. The open conductor
+  session answers through files the steps wait on (`autopilot.py conductor`).
+  The thread is their memory, not a live line.
 - Long-running agent sessions per team member, as in the "AI company" reference
   architecture. The deterministic scheduler stays in charge.
 - Websocket listeners (Slack Socket Mode, Discord Gateway). Polling every ~20 s
@@ -119,7 +124,7 @@ Rules that keep this robust:
 
 | Field | Notes |
 | --- | --- |
-| `author` | A role: `lead`, `dev-<EPIC>`, `reviewer`, `autopilot` (gate, scheduler, bridge), or `owner`. |
+| `author` | A role: `conductor`, `dev-<EPIC>`, `reviewer`, or `owner`. Older journals also hold `lead` and `autopilot`, both shown as the Conductor. |
 | `kind` | `plan`, `approval`, `event`, `question`, `answer`, `owner-question`, `decision`, `gate`, `review`, `report`, `note`, `reply`. |
 | `meta` | Flat string values used for lookup: `run`, `epic`, `question`, `decision`, `event`, `iteration`, `status`. Shown as tags, never as prose. |
 | `origin` | Set only on messages that came *from* the chat app (owner replies). The bridge never re-posts them. |
@@ -144,10 +149,10 @@ One place per project: **one Slack channel**, or **one Discord forum channel**.
 
 | | Slack | Discord |
 | --- | --- | --- |
-| Run thread | A top-level message "🛰 Run r1127-4f2a: <product>" and its replies | A forum post titled "Run r1127-4f2a" |
-| Epic thread | A top-level message "E2 · Sessions and login (r1127-4f2a)" and its replies | A forum post titled "E2 · Sessions and login" |
+| Run thread | A top-level message by the Conductor, "<what the team delivers>" with `🟡 running · run r1127-4f2a` under it, and its replies | A forum post titled "<what the team delivers>" |
+| Epic thread | A top-level message by "Developer E2", "E2 · Sessions and login", and its replies | A forum post titled "E2 · Sessions and login" |
 | Live status | The bot edits the top message's first line (`🟡 running · iteration 2/5`) | Forum **tags** on the post (`running`, `needs-owner`, `failed`, `merged`...) plus an edited first line |
-| Who is speaking | Each message shows `lead`, `dev-E2`, `reviewer`, `autopilot` as its name | Same, via a webhook on the forum |
+| Who is speaking | Each message shows `Conductor`, `Developer E2`, `Reviewer` as its name | Same, via a webhook on the forum |
 | Hidden metadata | Slack message metadata (`event_type: speckit_autopilot`, payload = `meta`) | None; the journal holds it |
 | Finding things | Search, plus metadata for tools | Forum tags filter, search |
 
@@ -262,7 +267,7 @@ case-insensitively after stripping a leading bot mention.
 
 | Message | Where | Effect |
 | --- | --- | --- |
-| `approve plan <run-id>` / `reject plan <run-id> <why>` | run thread | Gate 1. Approve records it and starts `drive`. Reject records it and ends the run; the reason goes back to the lead for re-planning. |
+| `approve plan <run-id>` / `reject plan <run-id> <why>` | run thread | Gate 1. Approve records it and starts `drive`. Reject records it and ends the run; the reason goes back to the conductor for re-planning. |
 | `approve land <run-id>` / `reject land <run-id> <why>` | run thread | Gate 2. Approve records it and runs `land`. Reject records it; the integration branch stays for inspection. |
 | `answer <question-id> <text>` | anywhere | Answers that product question. |
 | Any other text, when the epic has **exactly one** open product question | that epic's thread | Answers that question. The bot replies "Recorded as the answer to 003-Q1". |
@@ -292,10 +297,10 @@ every lead consult, the step's context gets `context/thread.md`:
 - 2026-11-27 09:02 · "Use the existing Postgres; no new infrastructure."
 
 ## This epic, oldest first
-**Developer (E2)** · 09:14 · question=003-Q1
+**Developer E2** · 09:14 · question=003-Q1
 Should a session expire after inactivity, or only on logout?
 
-**Team lead** · 09:16 · decision=D-003-Q1
+**Conductor** · 09:16 · decision=D-003-Q1
 After 30 minutes of inactivity; the handbook's security section requires it.
 
 **Autopilot** · 10:40 · iteration=2

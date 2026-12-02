@@ -2,7 +2,7 @@
 
 Autonomous Spec-Driven Development for Spec Kit, driven from your agent's chat. The agent acts as **conductor**: it plans **epics** from your requirements as a dependency DAG and holds two human gates in the conversation, the epic plan and the final merge. Between them, plain code runs each epic as an unattended **pipe** in its own git worktree. Each pipe loops `implement → converge → gate → review` until a **deterministic gate** and an **independent reviewer** pass. Passed epics merge one at a time into an integration branch.
 
-It runs like a development team: you are the **product owner**, the agent is the **team lead**, each pipe is a **developer**. No developer works blind. Each reads the lead's team handbook (`program.md`), an onboarding brief generated for its epic (what is already built, who works in parallel on what, who waits on it), and the team's decision log before every step. When a guess would be costly it asks the lead, and only product decisions reach you.
+It runs like a development team: you are the **product owner**, the agent session is the **conductor**, each pipe is a **developer**. The conductor answers the developers' questions and decides what happens after a failed attempt; when its session is closed, a headless conductor and a fixed policy stand in. No developer works blind. Each reads the conductor's team handbook (`program.md`), an onboarding brief generated for its epic (what is already built, who works in parallel on what, who waits on it), and the team's decision log before every step. When a guess would be costly it asks the conductor, and only product decisions reach you.
 
 Full reference: [Autopilot (autonomous SDD)](../../docs/reference/agentic-autopilot.md).
 
@@ -31,7 +31,7 @@ Then, in the agent's chat:
 | `speckit.autopilot.chat` | Connect the team to Slack or Discord (one at a time): a thread per epic and per run; approve, answer and steer by replying |
 | `speckit.autopilot.recover` | Diagnose failed or escalated epics, fix with your approval, reset and resume |
 | `speckit.autopilot.epics` | Internal: plan epics into `.specify/autopilot/epics.json` and write the team handbook `program.md` |
-| `speckit.autopilot.lead` | Internal: the team lead answering a developer's questions, or handing product questions to you |
+| `speckit.autopilot.lead` | Internal: the headless conductor answering a developer's questions, or handing product questions to you |
 | `speckit.autopilot.review` | Internal: independent read-only review of one epic's diff, as JSON |
 
 Engine (used by the commands and the headless workflows, not by you): `scripts/python/autopilot.py`, stdlib-only Python 3.11+.

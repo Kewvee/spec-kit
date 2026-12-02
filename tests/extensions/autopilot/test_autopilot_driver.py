@@ -406,8 +406,11 @@ def test_product_owner_question_pauses_only_that_developer(make_project):
     assert summary["counts"] == {"merged": 2}, (summary, stderr)
     [decision] = [json.loads(p.read_text()) for p in (root / ".specify" / "autopilot" / "decisions").glob("*.json")]
     assert decision["decided_by"] == "product owner" and decision["answer"] == "CSV only for now"
-    events = [json.loads(line)["event"] for line in (root / ".specify" / "autopilot" / "log.jsonl").read_text().splitlines()]
-    assert "question" in events and "answered" in events
+    events = [json.loads(line) for line in (root / ".specify" / "autopilot" / "log.jsonl").read_text().splitlines()]
+    assert "question" in [e["event"] for e in events] and "answered" in [e["event"] for e in events]
+    # Resuming after an answer is not a new attempt: pipe.max_attempts counts failures only.
+    starts = [e for e in events if e["event"] == "start" and e["epic"] == "E1"]
+    assert [s["attempt"] for s in starts] == [1, 1] and starts[1].get("resumed") is True
 
 
 # ── review fixes: approvals, fresh resources, halts, budget, landing ─────────

@@ -2,9 +2,9 @@ schema_version: "1.0"
 workflow:
   id: "autopilot-epic"
   name: "Autopilot Epic Pipe"
-  version: "1.0.0"
+  version: "1.1.0"
   author: "GitHub"
-  description: "One developer's epic, unattended: specify → plan → tasks, then implement → converge → gate → independent review until the deterministic gate passes, asking the team lead whenever a guess would be costly"
+  description: "One developer's epic, unattended: specify → plan → tasks, then implement → converge → gate → independent review until the deterministic gate passes, asking the conductor whenever a guess would be costly"
 
 requires:
   # Gate show_file and shell output_format require CLI 0.15.1 or later.
@@ -22,9 +22,9 @@ requires:
 # The autopilot scheduler runs this workflow inside each epic's git worktree
 # with SPECIFY_FEATURE_DIRECTORY pre-assigned and the team context in
 # .specify/autopilot/context/. Every agent step is told to read that context
-# first and to ask the team lead (a question file) instead of guessing costly
+# first and to ask the conductor (a question file) instead of guessing costly
 # things. After specify, after design and in every build iteration a
-# consult -> lead -> record trio files the questions, has the lead answer them
+# consult -> lead -> record trio files the questions, has the conductor answer them
 # and publishes the answers as team decisions.
 #
 # It also runs on its own in the current checkout for a single feature:
@@ -51,7 +51,7 @@ inputs:
   lead_model:
     type: string
     default: ""
-    prompt: "Optional model for the team lead answering questions (empty uses the integration default)"
+    prompt: "Optional model for the headless conductor answering questions (empty uses the integration default)"
 
 steps:
   # ── Spec ────────────────────────────────────────────────────────────────────
@@ -66,13 +66,15 @@ steps:
           args: |-
             {{ inputs.brief }}
 
-            TEAM CONTEXT: you are a developer on a team, working unattended. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md (when present; thread.md is your epic's conversation so far, including the product owner's notes): the spec must fit the program's architecture, conventions, contracts and decisions. Every user story needs numbered acceptance scenarios under "**Acceptance Scenarios**:" in Given/When/Then form; they become the tests the gate requires. Where the requirements leave something open, choose the reasonable interpretation and record it under Assumptions; only where a wrong guess would be costly, leave a [NEEDS CLARIFICATION: <specific question>] marker, and the team lead will answer it. Nobody reads chat. If the git extension's feature-branch hook runs, the feature branch already exists and is checked out (GIT_BRANCH_NAME is set): reuse it with --allow-existing-branch.
+            TEAM CONTEXT: you are a developer on a team, working unattended. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md (when present; thread.md is your epic's conversation so far, including the product owner's notes): the spec must fit the program's architecture, conventions, contracts and decisions. Every user story needs numbered acceptance scenarios under "**Acceptance Scenarios**:" in Given/When/Then form; they become the tests the gate requires. Where the requirements leave something open, choose the reasonable interpretation and record it under Assumptions; only where a wrong guess would be costly, leave a [NEEDS CLARIFICATION: <specific question>] marker, and the conductor will answer it. Nobody reads chat. If the git extension's feature-branch hook runs, the feature branch already exists and is checked out (GIT_BRANCH_NAME is set): reuse it with --allow-existing-branch.
 
   - id: spec-consult
     type: shell
     strict: true
     output_format: json
     run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py consult --stage spec"
+    # Waits for the open conductor session's answers (conductor.answer_minutes).
+    timeout: 3600
 
   - id: spec-ask
     type: if
@@ -106,7 +108,7 @@ steps:
         command: speckit.plan
         integration: "{{ inputs.integration }}"
         input:
-          args: "TEAM CONTEXT: you are a developer on a team, working unattended. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md: use the architecture, stack, conventions and contracts they define and the code your dependencies already built; stay within your epic's files and do not redesign what parallel teammates own. Record decisions and assumptions in research.md. For a costly-to-guess design question, write a question file for the team lead as epic-context.md explains, and plan around it. Nobody reads chat."
+          args: "TEAM CONTEXT: you are a developer on a team, working unattended. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md: use the architecture, stack, conventions and contracts they define and the code your dependencies already built; stay within your epic's files and do not redesign what parallel teammates own. Record decisions and assumptions in research.md. For a costly-to-guess design question, write a question file for the conductor as epic-context.md explains, and plan around it. Nobody reads chat."
       - id: tasks
         command: speckit.tasks
         integration: "{{ inputs.integration }}"
@@ -118,6 +120,8 @@ steps:
     strict: true
     output_format: json
     run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py consult --stage design"
+    # Waits for the open conductor session's answers (conductor.answer_minutes).
+    timeout: 3600
 
   - id: design-ask
     type: if
@@ -153,7 +157,7 @@ steps:
             command: speckit.implement
             integration: "{{ inputs.integration }}"
             input:
-              args: "TEAM CONTEXT: you are a developer on a team, working unattended; checklists were reviewed before this run. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md and follow them; Team Decisions tasks carry the lead's answers to your questions. Complete every unchecked task in tasks.md, including Convergence, Team Decisions and Autopilot Remediation phases. Run the project's tests as you go and mark a task [X] only when it is done and verified. Never weaken, skip or delete a test to make it pass. Every acceptance test must keep its scenario ID (NNN-USx-ASy) in its name or a comment. Stay within your epic's files. When a wrong guess would be costly (a contract another epic uses, the data model, public behavior, security), write a question file for the team lead as epic-context.md explains, leave that task unchecked and continue with the rest. Never ask in chat."
+              args: "TEAM CONTEXT: you are a developer on a team, working unattended; checklists were reviewed before this run. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md and follow them; Team Decisions tasks carry the conductor's answers to your questions. Complete every unchecked task in tasks.md, including Convergence, Team Decisions and Autopilot Remediation phases. Run the project's tests as you go and mark a task [X] only when it is done and verified. Never weaken, skip or delete a test to make it pass. Every acceptance test must keep its scenario ID (NNN-USx-ASy) in its name or a comment. Stay within your epic's files. When a wrong guess would be costly (a contract another epic uses, the data model, public behavior, security), write a question file for the conductor as epic-context.md explains, leave that task unchecked and continue with the rest. Never ask in chat."
 
           - id: converge
             command: speckit.converge
@@ -166,6 +170,8 @@ steps:
             strict: true
             output_format: json
             run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py consult --stage build"
+            # Waits for the open conductor session's answers (conductor.answer_minutes).
+            timeout: 3600
 
           - id: ask
             type: if

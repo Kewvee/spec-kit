@@ -18,6 +18,14 @@ Usage (from the project root, or an epic worktree for the pipe commands):
     autopilot.py reset EPIC_ID
     autopilot.py answer QUESTION_ID --text "..."   the product owner answers
 
+  Conductor (the session that planned the run; see /speckit.autopilot.run)
+    autopilot.py conductor watch [--timeout SEC]   mark the session open; wait for work
+    autopilot.py conductor decide EPIC retry|give-up|escalate --note "..."
+    autopilot.py conductor answer QUESTION_ID --text "..." [--rationale "..."] [--applies-to epic]
+    autopilot.py conductor answer QUESTION_ID --owner --why "..." --text "<recommendation>" [--option "..."]
+    autopilot.py conductor say [--epic EPIC] --text "..."   a note to the team (and the chat)
+    autopilot.py conductor detach                  the session is closing
+
   Team chat (Slack or Discord; see chat in autopilot-config.yml)
     autopilot.py chat check [--hello]     credentials, permissions, owner ID; post a hello
     autopilot.py chat bridge [--detach] [--once]   mirror threads, take the owner's replies
@@ -53,7 +61,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from autopilot_core import bridge, chat, driver, gate, team  # noqa: E402
+from autopilot_core import bridge, chat, conductor, driver, gate, team  # noqa: E402
 from autopilot_core.connector import ConnectorError  # noqa: E402
 from autopilot_core.config import ConfigError, load_config  # noqa: E402
 from autopilot_core.spec import FeatureError  # noqa: E402
@@ -97,6 +105,19 @@ def build_parser() -> argparse.ArgumentParser:
     talk.add_argument("--once", action="store_true", help="bridge: one tick, then exit")
     talk.add_argument("--hello", action="store_true", help="check: also post a hello thread")
     talk.add_argument("--confirm", action="store_true", help="replay: confirm posting the journal's history")
+    lead = sub.add_parser("conductor", help="the conductor session: watch, decide, answer, say, detach")
+    lead.add_argument("action", choices=["watch", "decide", "answer", "say", "detach"])
+    lead.add_argument("target", nargs="?", default="", help="decide: the epic; answer: the question ID")
+    lead.add_argument("verdict", nargs="?", default="", help="decide: retry, give-up or escalate")
+    lead.add_argument("--timeout", type=float, default=540, help="watch: seconds to wait at most")
+    lead.add_argument("--note", default="", help="decide: what you found and what happens next")
+    lead.add_argument("--text", default="")
+    lead.add_argument("--rationale", default="")
+    lead.add_argument("--applies-to", default="program", choices=["program", "epic"])
+    lead.add_argument("--owner", action="store_true", help="answer: hand the question to the product owner")
+    lead.add_argument("--why", default="", help="answer --owner: why it is a product decision")
+    lead.add_argument("--option", action="append", default=[], help="answer --owner: an option (repeat)")
+    lead.add_argument("--epic", default="", help="say: post in this epic's thread (default: the run thread)")
     ans = sub.add_parser("answer", help="record the product owner's answer to a question")
     ans.add_argument("question_id")
     ans.add_argument("--text", required=True)
@@ -120,6 +141,33 @@ def _chat(root: Path, config: dict, args: argparse.Namespace) -> tuple[int, dict
                        "run again with --confirm once the product owner agreed"}
         return 0, bridge.confirm_replay(root, config)
     return 0, chat.health(root, config)
+
+
+def _conductor(root: Path, config: dict, args: argparse.Namespace) -> tuple[int, dict]:
+    if args.action == "watch":
+        return 0, driver.watch(root, timeout=max(0.0, min(args.timeout, 590)))
+    if args.action == "detach":
+        return 0, conductor.detach(root)
+    conductor.heartbeat(root)  # the session is at work: nobody stands in for it meanwhile
+    try:
+        if args.action == "answer":
+            return 0, conductor.answer(driver.checkouts(root), args.target, args.text, args.rationale,
+                                       args.applies_to, args.owner, args.why, args.option)
+        state = driver.load_state(root)
+        if args.action == "decide":
+            return 0, conductor.decide(root, state, args.target, args.verdict, args.note,
+                                       config["pipe"]["max_attempts"])
+        if not args.text.strip():
+            raise ValueError("say needs --text")
+        run = driver.run_id(state)
+        if args.epic and args.epic not in state["epics"]:
+            raise ValueError(f"unknown epic {args.epic}")
+        thread = chat.epic_thread(run, args.epic) if args.epic else chat.run_thread(run)
+        chat.post(root, thread, "conductor", args.text.strip(), kind="note",
+                  meta={"epic": args.epic} if args.epic else {})
+        return 0, {"ok": True, "thread": thread}
+    except ValueError as exc:
+        return 1, {"ok": False, "error": str(exc)}
 
 
 def _journal_answer(root: Path, result: dict, question_id: str, text: str) -> None:
@@ -178,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(code, out)
         if args.command == "chat":
             return _emit(*_chat(root, config, args))
+        if args.command == "conductor":
+            return _emit(*_conductor(root, config, args))
         if args.command == "new-run":
             return _emit(*driver.new_run(root))
         if args.command == "report":
