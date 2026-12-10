@@ -171,7 +171,7 @@ The team's conversation can be followed and steered from one chat app. Each run 
   - `approve land <run-id>` or `reject land <run-id> <why>`;
   - `stop`, `resume` and `status`.
   
-  In an epic thread, a plain reply answers its open product question if there is exactly one; otherwise use `answer <question-id> <decision>`. Anything else is a note the developers must follow. Approvals need the exact phrase and the current run ID; a reaction or "ok" does not count.
+  In an epic thread, a plain reply answers its open product question if there is exactly one; otherwise use `answer <question-id> <decision>`. Anything else is a note the developers must follow. Approvals need the exact phrase and the current run, by its ID or its name (`approve plan r1202-market-data` or `approve plan market-data`). A near miss records nothing and gets a "did you mean" reply. A reaction or "ok" does not count.
 - **Summaries only.** Messages give the gate results per check and the reviewer's blocking findings in one line each. Raw test output, diffs and environment never leave the repository; messages name the report file instead.
 - **Flood guard.** At most `chat.max_posts_per_minute` posts per minute. A bigger backlog is folded into one digest message.
 - **Switching apps.** Change the provider with `/speckit.autopilot.chat connect <other>`. The new app's delivery state starts empty, so it posts nothing until you confirm `chat replay --confirm`, which posts the journal's history marked as replayed. The old app keeps its threads.
@@ -279,6 +279,7 @@ Each epic in `epics.json` has an `id`, a kebab-case `slug`, a `title`, `goal`, `
 - rejects unknown or self dependencies, duplicates, missing acceptance criteria and cycles;
 - **serializes overlapping epics**: when two independent epics' `touches` may overlap (or one declares none), the later epic gets a dependency on the earlier one, and `dag.md` marks it `(added)`;
 - assigns `specs/NNN-<slug>` directories and `autopilot/NNN-<slug>` branches up front, in dependency order, so parallel pipes never race for the next feature number.
+- names the run: `plan-check --name market-data` gives the run ID `r<MMDD>-market-data` (kebab-case, at most 30 characters). The conductor picks the name from the epics' common goal. Without a name, the ID ends in a random code. A name already used by an earlier run, its branches or its chat thread gets a short random suffix.
 
 ## One pipe
 

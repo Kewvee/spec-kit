@@ -43,7 +43,7 @@ Run `AP status`. Then act on `stage`:
 | --- | --- |
 | `no-plan`, `planned-unchecked` | Go to Step 2 |
 | `awaiting-plan-approval` | A checked plan exists that was never approved. Go to Step 4 (or Step 3 with `replan`) |
-| `plan-rejected` | The user rejected this plan (`approvals.plan.note` says why). Go to Step 3 with `replan`: revise `epics.json` / `program.md` and run `AP plan-check --reset`, which starts a new run ID |
+| `plan-rejected` | The user rejected this plan (`approvals.plan.note` says why). Go to Step 3 with `replan`: revise `epics.json` / `program.md` and run `AP plan-check --reset --name <run-name>`, which starts a new run ID |
 | `driving` | A drive is already running. Do **not** start another. Report progress as `__SPECKIT_COMMAND_AUTOPILOT_STATUS__` would, then go to Step 5's waiting loop |
 | `interrupted` | The drive stopped before finishing (machine slept, terminal closed). Tell the user, then resume with Step 5. Finished epics are never repeated |
 | `awaiting-human` | Developers are waiting on product-owner questions. Go to **Answering questions**, then Step 5 |
@@ -83,7 +83,7 @@ Then ask the user to **approve**, **change** something, or **cancel**. This gate
 
 - Proceed only on an explicit approval given in this conversation, after the current plan was shown. Silence, "looks interesting" or approval of an earlier version is not approval.
 - On approval: record it with `AP approve plan --run <run_id>` (the `run_id` from `AP status`). This records the product owner's verdict and starts the drive detached; `drive` refuses to run without it. Then go to Step 5.
-- On a change request: edit `epics.json` and/or `program.md`, rerun `AP plan-check --reset` (a new run ID), and show the plan again.
+- On a change request: edit `epics.json` and/or `program.md`, rerun `AP plan-check --reset --name <run-name>` (a new run ID: the same name is fine, plan-check adds a short suffix), and show the plan again.
 - On cancel: record it with `AP approve plan --reject --note "<why>"` and stop. Nothing has been created yet besides `.specify/autopilot/`.
 
 ## Step 5: Drive (unattended)

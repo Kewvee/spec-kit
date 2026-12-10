@@ -23,8 +23,10 @@ A ``.specify/autopilot/STOP`` file stops new pipes from starting.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -197,7 +199,74 @@ def _default_worktree_root(root: Path) -> Path:
     return root.parent / f"{root.name}.worktrees" / "autopilot"
 
 
-def plan_check(root: Path, config: dict[str, Any], reset: bool = False) -> tuple[int, dict[str, Any]]:
+RUN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+RUN_NAME_MAX = 30
+
+
+def run_name_problem(name: str) -> str:
+    """Why ``name`` cannot name a run, or "" when it can."""
+    if not RUN_NAME_RE.match(name):
+        return (f"run name {name!r} must be kebab-case: lowercase letters and digits in words joined by "
+                "single hyphens, for example market-data")
+    if len(name) > RUN_NAME_MAX:
+        return f"run name {name!r} is {len(name)} characters; keep it to {RUN_NAME_MAX}"
+    return ""
+
+
+def _run_id_taken(root: Path, config: dict[str, Any], candidate: str, current: str | None) -> bool:
+    """Whether a run with this ID already left a trace: its state, archive, chat threads or branches."""
+    if candidate == current:
+        return True
+    state_dir = ensure_state_dir(root)
+    if (state_dir / "runs" / candidate).exists() or chat.thread_path(root, chat.run_thread(candidate)).exists():
+        return True
+    run_cfg = config["run"]
+    integration = run_cfg["integration_branch"]
+    if "{run}" in integration and git_ok(root, "show-ref", "--verify", "--quiet",
+                                         f"refs/heads/{integration.replace('{run}', candidate)}"):
+        return True
+    prefix = run_cfg["branch_prefix"]
+    if "{run}" in prefix and git(root, "branch", "--list", f"{prefix.replace('{run}', candidate)}*"):
+        return True
+    return False
+
+
+def new_run_id_for(root: Path, config: dict[str, Any], name: str = "", current: str | None = None) -> str:
+    """``r<MMDD>-<name>``, or ``r<MMDD>-<random>`` without a name; a random suffix settles a collision."""
+    stem = f"r{datetime.now(timezone.utc):%m%d}"
+    if name:
+        candidate = f"{stem}-{name}"
+        if not _run_id_taken(root, config, candidate, current):
+            return candidate
+        stem = candidate
+    for _ in range(20):
+        candidate = f"{stem}-{_secrets.token_hex(2)}"
+        if not _run_id_taken(root, config, candidate, current):
+            return candidate
+    return f"{stem}-{_secrets.token_hex(4)}"
+
+
+def match_run(given: str, current: str) -> tuple[bool, str]:
+    """Whether ``given`` names the current run, and if not, a hint when it looks like a typo of it.
+
+    The full run ID counts, and so does its part after the date (``market-data`` for
+    ``r1202-market-data``): that part is unique to the run, so neither can name another one.
+    """
+    text = given.strip().strip("`'\"").lower()
+    if text in (current.lower(), current.split("-", 1)[-1].lower()):
+        return True, ""
+    close = max(difflib.SequenceMatcher(None, text, current.lower()).ratio(),
+                difflib.SequenceMatcher(None, text, current.split("-", 1)[-1].lower()).ratio())
+    return False, current if close >= 0.75 else ""
+
+
+def plan_check(root: Path, config: dict[str, Any], reset: bool = False,
+               name: str = "") -> tuple[int, dict[str, Any]]:
+    name = name.strip()
+    if name:
+        problem = run_name_problem(name)
+        if problem:
+            return 1, {"ok": False, "problems": [problem]}
     state_dir = ensure_state_dir(root)
     plan_path = state_dir / "epics.json"
     if not plan_path.is_file():
@@ -227,7 +296,7 @@ def plan_check(root: Path, config: dict[str, Any], reset: bool = False) -> tuple
     notes = dag_mod.serialise_overlaps(epics)
     feature_dirs = dag_mod.assign_feature_dirs(epics, root / "specs")
     run_cfg = config["run"]
-    new_run_id = f"r{datetime.now(timezone.utc):%m%d}-{_secrets.token_hex(2)}"
+    new_run_id = new_run_id_for(root, config, name, existing.get("run_id") if isinstance(existing, dict) else None)
     base_branch = run_cfg["base_branch"] or git(root, "branch", "--show-current")
     if not base_branch:
         return 1, {"ok": False, "problems": ["HEAD is detached; check out the base branch or set run.base_branch"]}
@@ -748,8 +817,14 @@ def approve(
         return 1, {"ok": False, "error": f"unknown gate {gate!r} (expected plan or land)"}
     state = load_state(root)
     current = run_id(state)
-    if expected_run and expected_run != current:
-        return 1, {"ok": False, "error": f"run {expected_run} is not the current run ({current})"}
+    if expected_run:
+        matches, guess = match_run(expected_run, current)
+        if not matches:
+            if guess:
+                return 1, {"ok": False, "did_you_mean": guess,
+                           "error": f"run {expected_run} is not the current run. Did you mean {guess}? "
+                                    f"Nothing was recorded; send it again with {guess}."}
+            return 1, {"ok": False, "error": f"run {expected_run} is not the current run ({current})"}
     status = run_status(root)
     allowed = {"plan": {"awaiting-plan-approval"}, "land": {"awaiting-land", "finished-nothing-merged"}}[gate]
     if status["stage"] not in allowed:

@@ -5,7 +5,7 @@ Usage (from the project root, or an epic worktree for the pipe commands):
 
   Conductor (main checkout)
     autopilot.py preflight [--requirements DIR] [--baseline]
-    autopilot.py plan-check [--reset]
+    autopilot.py plan-check [--reset] [--name SLUG]
     autopilot.py approve plan|land [--reject] [--note TEXT] [--run RUN_ID] [--no-act]
                                  the product owner's verdict; approving the plan
                                  starts a detached drive, approving land lands
@@ -81,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     pre.add_argument("--baseline", action="store_true", help="also run the gate checks on HEAD")
     plan = sub.add_parser("plan-check")
     plan.add_argument("--reset", action="store_true")
+    plan.add_argument("--name", default="", help="a short kebab-case name for the run (<= 30 chars), "
+                      "e.g. market-data: the run ID becomes r<MMDD>-<name>")
     drv = sub.add_parser("drive")
     drv.add_argument("--integration", default=os.environ.get("AUTOPILOT_INTEGRATION", ""))
     drv.add_argument("--detach", action="store_true", help="start in the background and return immediately")
@@ -91,7 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
     appr.add_argument("gate", choices=["plan", "land"])
     appr.add_argument("--reject", action="store_true")
     appr.add_argument("--note", default="")
-    appr.add_argument("--run", default="", help="the run ID being approved (must be the current run)")
+    appr.add_argument("--run", default="",
+                      help="the run being approved: its ID or its name (must be the current run)")
     appr.add_argument("--via", default="agent chat")
     appr.add_argument("--no-act", action="store_true", help="only record: do not start the drive / land")
     reset = sub.add_parser("reset")
@@ -197,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "preflight":
             return _emit(*driver.preflight(root, config, args.requirements, args.baseline))
         if args.command == "plan-check":
-            code, out = driver.plan_check(root, config, reset=args.reset)
+            code, out = driver.plan_check(root, config, reset=args.reset, name=args.name)
             if code == 0:
                 out["chat"] = bridge.ensure_running(root, config)  # gate 1 can be answered in chat
             return _emit(code, out)

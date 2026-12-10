@@ -2,6 +2,20 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.7] - 2026-12-02
+
+> **Experimental.** Personal fork release. Requested by a project owner who mistyped a random run ID in Slack.
+
+### Added
+
+- **Readable run names.** `plan-check --name market-data` gives the run ID `r<MMDD>-market-data` instead of a random code. The name is kebab-case, at most 30 characters, and the conductor picks it from the epics' common goal (`/speckit.autopilot.epics` and `/speckit.autopilot.run` now pass it). Without a name, the ID still ends in a random code. A name already used by an earlier run, its branches or its chat thread gets a short random suffix, so a run never reuses another run's branches or thread.
+- **Approvals by name.** `approve plan market-data` approves the current run as well as `approve plan r1202-market-data`; both name only that run.
+- **"Did you mean".** A near miss, such as `approve plan r102-5ac8`, records nothing and answers with the current run and the exact phrase to send, instead of only "not the current run".
+
+### Changed
+
+- The plan message in the team chat starts with the run name, then what the team will deliver.
+
 ## [1.4.5-autopilot.6] - 2026-12-02
 
 > **Experimental.** Personal fork release. Fixes found by a review of the 1.4.5-autopilot.5 upgrade in a project.

@@ -459,9 +459,14 @@ def _digest(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _approval_reply(gate: str, verb: str, code: int, out: dict[str, Any]) -> str:
     if code != 0 and not out.get("verdict"):
+        guess = out.get("did_you_mean")
+        if guess:
+            return (f"That is not the current run. Did you mean **{guess}**? Nothing was recorded; "
+                    f"to {verb} it, reply `{verb} {gate} {guess}`.")
         return f"Could not {verb} the {gate}: {out.get('error') or 'unknown error'}"
     if verb == "reject":
-        return f"The {gate} is rejected for run {out.get('run_id')}. Nothing more happens until the lead revises it."
+        return (f"The {gate} is rejected for run {out.get('run_id')}. "
+                "Nothing more happens until the conductor revises it.")
     if gate == "plan":
         drive = out.get("drive") or {}
         if drive.get("started") or drive.get("already_running"):
@@ -618,7 +623,8 @@ def plan_text(config: dict[str, Any], state: dict[str, Any], root: Path | None =
     run = driver.run_id(state)
     epics = [state["epics"][i] for i in state["order"]]
     title = driver.run_title(root, state) if root is not None else state.get("title") or ""
-    lines = [f"**{title}**" if title else "", f"I'm the conductor. Here is the plan (run {run}): {len(epics)} epic(s) "
+    lines = [f"**{run}**" + (f" · {title}" if title else ""),
+             f"I'm the conductor. Here is the plan: {len(epics)} epic(s) "
              f"on `{state['base_branch']}`, each built by its own developer.", ""]
     for epic in epics[:30]:
         deps = ", ".join(epic["depends_on"]) or "nothing"

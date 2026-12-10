@@ -125,4 +125,4 @@ Tell the user once, after a successful connect:
 | `stop`, `resume`, `status` | run thread | Stop new epics, undo the stop, show where things stand |
 | anything else | a thread | A note the developers must follow (in the run thread: for the whole team) |
 
-Approvals count only with the exact phrase and the current run ID, from the owner's account. A reaction or an "ok" does not count.
+Approvals count only with the exact phrase and the current run, from the owner's account. The run may be named by its ID (`approve plan r1202-market-data`) or by its name (`approve plan market-data`). A near miss records nothing and gets a "did you mean" reply. A reaction or an "ok" does not count.

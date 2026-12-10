@@ -371,7 +371,8 @@ def test_threads_are_named_for_what_the_team_builds(make_project):
     title, status, _ = bridge.thread_header(chat.epic_thread(state["run_id"], "E1"))
     assert title == "E1 · Epic alpha" and state["run_id"] in status
     plan_message = _render(root, {"event": "planned", "run": state["run_id"]})[0]
-    assert plan_message["author"] == "conductor" and plan_message["text"].startswith("**Daily prices for AI agents**")
+    assert plan_message["author"] == "conductor" and plan_message["text"].startswith(
+        f"**{state['run_id']}** · Daily prices for AI agents")
     # Without a title, the handbook's first heading names the run.
     del state["title"]
     assert driver.run_title(root, state) == "Demo Reports"
