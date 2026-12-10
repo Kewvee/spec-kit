@@ -327,19 +327,26 @@ def _render(root: Path, event: dict) -> list[dict]:
     return bridge_mod.render_event(root, load_config(root), driver.load_state(root), event)
 
 
+def _talk(messages: list[dict]) -> list[dict]:
+    """The thread's conversation, without the one-line status lines (tested in test_autopilot_progress)."""
+    return [m for m in messages if not m.get("status")]
+
+
 def test_developers_open_their_threads_and_report_failures_in_their_own_words(make_project):
     root = make_project([_epic("E1", "alpha"), _epic("E2", "beta", ["E1"])])
     _plan(root)
     run = driver.run_id(driver.load_state(root))
 
-    intro = _render(root, {"event": "start", "epic": "E2", "attempt": 1})
+    intro = _talk(_render(root, {"event": "start", "epic": "E2", "attempt": 1}))
     assert intro[0]["author"] == "dev-E2" and intro[0]["thread"] == chat.epic_thread(run, "E2")
     assert "I'm the developer for **E2 · Epic beta**" in intro[0]["text"] and "Builds on: E1" in intro[0]["text"]
 
     home = str(Path.home())
-    failed = _render(root, {"event": "attempt-failed", "epic": "E1", "attempt": 1, "kind": "permissions",
-                            "step": "check-spec", "reason": "step check-spec failed: Shell command exited with code 1.",
-                            "detail": f"I could not write {home}/secret/spec.md\napi_key=abc123 was set\n\nnothing on disk"})
+    failed = _talk(_render(root, {"event": "attempt-failed", "epic": "E1", "attempt": 1, "kind": "permissions",
+                                  "step": "check-spec",
+                                  "reason": "step check-spec failed: Shell command exited with code 1.",
+                                  "detail": f"I could not write {home}/secret/spec.md\napi_key=abc123 was set\n\n"
+                                            "nothing on disk"}))
     dev, lead = failed
     assert dev["author"] == "dev-E1" and lead["author"] == "conductor" and lead["thread"] == chat.run_thread(run)
     assert "at step `check-spec`" in dev["text"] and "~/secret/spec.md" in dev["text"] and home not in dev["text"]
@@ -350,9 +357,11 @@ def test_developers_open_their_threads_and_report_failures_in_their_own_words(ma
     assert retry[0]["author"] == "conductor" and retry[0]["text"].startswith("🔁 Automatic decision")
     gave_up = _render(root, {"event": "failed", "epic": "E1", "by": "conductor", "reason": "crash",
                              "note": "The service is down; stopping."})
-    assert gave_up[0]["author"] == "conductor" and gave_up[0]["mention_owner"] is True
-    assert "The service is down" in gave_up[0]["text"]
-    blocked = _render(root, {"event": "blocked", "epic": "E2", "reason": "dependency did not merge: E1"})
+    # One line mentions the owner (also in the channel); the detail under it does not ping again.
+    assert gave_up[0]["author"] == "conductor" and gave_up[0]["mention_owner"] is True and gave_up[0]["status"]
+    assert "The service is down" in gave_up[0]["text"] and "The service is down" in gave_up[1]["text"]
+    assert gave_up[1]["mention_owner"] is False
+    blocked = _talk(_render(root, {"event": "blocked", "epic": "E2", "reason": "dependency did not merge: E1"}))
     assert "reset" in blocked[0]["text"] and blocked[0]["author"] == "conductor"
 
 
@@ -473,7 +482,7 @@ def test_blocked_names_only_the_dependency_that_ended_badly(make_project):
     state["epics"]["E1"]["status"] = "failed"
     state["epics"]["E2"]["status"] = "running"
     driver.save_state(root, state)
-    text = _render(root, {"event": "blocked", "epic": "E3"})[0]["text"]
+    text = _talk(_render(root, {"event": "blocked", "epic": "E3"}))[0]["text"]
     assert "builds on E1," in text and "E2" not in text
 
 

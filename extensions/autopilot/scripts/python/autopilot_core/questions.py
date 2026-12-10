@@ -12,10 +12,16 @@ escalation path handles it.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from .util import read_json_lenient
+
+# One question per message, like a conversation (design/team-chat-v2.md §10).
+QUESTION_MAX = 280
+LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+(.*\S)\s*$")
+SENTENCE_QUESTION_RE = re.compile(r"(?<=\?)\s+(?=\S)")
 
 
 def questions_dir(project_root: Path, feature_dir: Path) -> Path:
@@ -53,3 +59,32 @@ def open_blocking(qdir: Path) -> list[dict[str, Any]]:
         q for q in load_questions(qdir)
         if q.get("blocking", True) is not False and not q.get("applied") and not answered(q)
     ]
+
+
+def split_questions(text: str) -> list[str]:
+    """Several questions written as one: a numbered or bulleted list, or "A? B?" on one line.
+
+    Each becomes its own question. Anything else stays one question, whitespace folded.
+    """
+    items = [m.group(1) for line in text.splitlines() if (m := LIST_ITEM_RE.match(line))]
+    if len(items) >= 2:
+        return [" ".join(i.split()) for i in items]
+    flat = " ".join(text.split())
+    parts = [p.strip() for p in SENTENCE_QUESTION_RE.split(flat) if p.strip()]
+    if len(parts) >= 2 and all(p.endswith("?") and len(p.split()) >= 3 for p in parts):
+        return parts
+    return [flat] if flat else []
+
+
+def shape_problem(text: str) -> str:
+    """Why ``text`` is not one short question, or "" when it is."""
+    flat = " ".join(text.split())
+    if not flat:
+        return "the question is empty"
+    if len(split_questions(text)) > 1 or flat.count("?") > 1:
+        return ("ask one question per call; ask the next one after this one is answered "
+                "(your questions are asked in order)")
+    if len(flat) > QUESTION_MAX:
+        return (f"keep the question to {QUESTION_MAX} characters (it is {len(flat)}); "
+                "put the background in --context, where the conductor reads it")
+    return ""

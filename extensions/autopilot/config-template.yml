@@ -43,8 +43,12 @@ pipe:
   # up, or hand it to you. Epics that depend on it wait meanwhile.
   max_attempts: 3
   # Questions one developer may ask the conductor before the epic counts as
-  # under-specified and goes to a human.
+  # under-specified and goes to a human. They ask one at a time, in order.
   max_questions: 8
+  # An attempt stopped by the agent's usage limit waits for the reset (this long
+  # when the agent did not say when) and does not use up an attempt.
+  quota_wait_minutes: 30
+  max_quota_waits: 6
 
 run:
   max_parallel: 2
@@ -104,6 +108,15 @@ chat:
   provider: none
   poll_seconds: 20
   max_posts_per_minute: 20
+  # Status lines: one line each (at most this many characters) at every step and
+  # loop, also sent to the channel. Detail stays in the thread.
+  status_max_chars: 140
+  broadcast_status: true
+  # Silence limit: the longest a running epic may go without a status line
+  # before a fact-based one is posted for it.
+  progress_silence_minutes: 15
+  # No ticked task and no changed file for this long: reported as stuck.
+  stuck_minutes: 30
   slack:
     # The channel's ID (C0123ABCD). A private channel keeps the team's talk private.
     channel_id: ""

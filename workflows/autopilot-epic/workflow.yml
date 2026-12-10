@@ -2,7 +2,7 @@ schema_version: "1.0"
 workflow:
   id: "autopilot-epic"
   name: "Autopilot Epic Pipe"
-  version: "1.1.0"
+  version: "1.2.0"
   author: "GitHub"
   description: "One developer's epic, unattended: specify → plan → tasks, then implement → converge → gate → independent review until the deterministic gate passes, asking the conductor whenever a guess would be costly"
 
@@ -59,6 +59,13 @@ steps:
     type: if
     condition: "{{ inputs.phase == 'full' }}"
     then:
+      - id: specify-progress
+        type: shell
+        strict: true
+        output_format: json
+        # A one-line status for the team chat; never fails the pipe.
+        run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step specify"
+
       - id: specify
         command: speckit.specify
         integration: "{{ inputs.integration }}"
@@ -104,11 +111,25 @@ steps:
     type: if
     condition: "{{ inputs.phase != 'build' }}"
     then:
+      - id: plan-progress
+        type: shell
+        strict: true
+        output_format: json
+        # A one-line status for the team chat; never fails the pipe.
+        run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step plan"
+
       - id: plan
         command: speckit.plan
         integration: "{{ inputs.integration }}"
         input:
           args: "TEAM CONTEXT: you are a developer on a team, working unattended. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md: use the architecture, stack, conventions and contracts they define and the code your dependencies already built; stay within your epic's files and do not redesign what parallel teammates own. Record decisions and assumptions in research.md. For a costly-to-guess design question, write a question file for the conductor as epic-context.md explains, and plan around it. Nobody reads chat."
+      - id: tasks-progress
+        type: shell
+        strict: true
+        output_format: json
+        # A one-line status for the team chat; never fails the pipe.
+        run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step tasks"
+
       - id: tasks
         command: speckit.tasks
         integration: "{{ inputs.integration }}"
@@ -153,11 +174,25 @@ steps:
         max_iterations: 25
         condition: "{{ not steps.decide.output.data.finished }}"
         steps:
+          - id: implement-progress
+            type: shell
+            strict: true
+            output_format: json
+            # A one-line status for the team chat; never fails the pipe.
+            run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step implement"
+
           - id: implement
             command: speckit.implement
             integration: "{{ inputs.integration }}"
             input:
               args: "TEAM CONTEXT: you are a developer on a team, working unattended; checklists were reviewed before this run. First read .specify/autopilot/context/epic-context.md, program.md, decisions.md and thread.md and follow them; Team Decisions tasks carry the conductor's answers to your questions. Complete every unchecked task in tasks.md, including Convergence, Team Decisions and Autopilot Remediation phases. Run the project's tests as you go and mark a task [X] only when it is done and verified. Never weaken, skip or delete a test to make it pass. Every acceptance test must keep its scenario ID (NNN-USx-ASy) in its name or a comment. Stay within your epic's files. When a wrong guess would be costly (a contract another epic uses, the data model, public behavior, security), write a question file for the conductor as epic-context.md explains, leave that task unchecked and continue with the rest. Never ask in chat."
+
+          - id: converge-progress
+            type: shell
+            strict: true
+            output_format: json
+            # A one-line status for the team chat; never fails the pipe.
+            run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step converge"
 
           - id: converge
             command: speckit.converge
@@ -202,6 +237,13 @@ steps:
             type: if
             condition: "{{ steps.gate.output.data.checks_passed and not steps.gate.output.data.finished }}"
             then:
+              - id: review-progress
+                type: shell
+                strict: true
+                output_format: json
+                # A one-line status for the team chat; never fails the pipe.
+                run: "python3 .specify/extensions/autopilot/scripts/python/autopilot.py progress --step review"
+
               - id: review
                 command: speckit.autopilot.review
                 integration: "{{ inputs.integration }}"

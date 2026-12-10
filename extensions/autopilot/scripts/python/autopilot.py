@@ -38,6 +38,9 @@ Usage (from the project root, or an epic worktree for the pipe commands):
     autopilot.py check-spec
     autopilot.py gate
     autopilot.py decide
+    autopilot.py progress --step NAME      a step starts: post its status line (never fails)
+    autopilot.py chat ask "One question?" [--context ...] [--option ...] [--recommend ...]
+    autopilot.py chat post --status "One line"   the developer's own status line
     autopilot.py pipe-result
 
   Setup
@@ -61,7 +64,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from autopilot_core import bridge, chat, conductor, driver, gate, team  # noqa: E402
+from autopilot_core import bridge, chat, conductor, driver, gate, progress, team  # noqa: E402
 from autopilot_core.connector import ConnectorError  # noqa: E402
 from autopilot_core.config import ConfigError, load_config  # noqa: E402
 from autopilot_core.spec import FeatureError  # noqa: E402
@@ -102,8 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("consult", "record"):
         step = sub.add_parser(name)
         step.add_argument("--stage", default="build", choices=["spec", "design", "build"])
-    talk = sub.add_parser("chat", help="team chat: check, bridge, stop, replay, status")
-    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status"])
+    talk = sub.add_parser("chat", help="team chat: check, bridge, stop, replay, status; agents: post, ask")
+    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status", "post", "ask"])
+    talk.add_argument("text", nargs="?", default="", help="post: the line; ask: the one question")
+    talk.add_argument("--status", action="store_true", help="post: a one-line status line (also sent to the channel)")
+    talk.add_argument("--context", default="", help="ask: the background the conductor reads")
+    talk.add_argument("--option", action="append", default=[], help="ask: an option (repeat)")
+    talk.add_argument("--recommend", default="", help="ask: your preferred option and why")
+    talk.add_argument("--not-blocking", action="store_true", help="ask: the question blocks nothing")
     talk.add_argument("--detach", action="store_true", help="bridge: start in the background")
     talk.add_argument("--once", action="store_true", help="bridge: one tick, then exit")
     talk.add_argument("--hello", action="store_true", help="check: also post a hello thread")
@@ -121,6 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     lead.add_argument("--why", default="", help="answer --owner: why it is a product decision")
     lead.add_argument("--option", action="append", default=[], help="answer --owner: an option (repeat)")
     lead.add_argument("--epic", default="", help="say: post in this epic's thread (default: the run thread)")
+    prog = sub.add_parser("progress", help="a pipe step starts: post its status line (never fails)")
+    prog.add_argument("--step", required=True)
     ans = sub.add_parser("answer", help="record the product owner's answer to a question")
     ans.add_argument("question_id")
     ans.add_argument("--text", required=True)
@@ -128,6 +139,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _chat(root: Path, config: dict, args: argparse.Namespace) -> tuple[int, dict]:
+    if args.action == "ask":
+        out = team.ask(root, config, args.text, args.context, args.option, args.recommend,
+                       blocking=not args.not_blocking)
+        return (0 if out["ok"] else 1), out
+    if args.action == "post":
+        if not args.status:
+            return 1, {"ok": False, "error": "chat post needs --status (one line); replies and files come later"}
+        return 0, progress.post_from_pipe(root, config, args.text)
     if args.action == "check":
         return bridge.check(root, config, hello=args.hello)
     if args.action == "bridge":
@@ -239,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(*driver.land(root, config))
         if args.command == "reset":
             return _emit(*driver.reset_epic(root, config, args.epic_id))
+        if args.command == "progress":
+            return _emit(0, progress.step(root, config, args.step))
         if args.command == "consult":
             return _emit(0, team.collect(root, config, args.stage))
         if args.command == "record":

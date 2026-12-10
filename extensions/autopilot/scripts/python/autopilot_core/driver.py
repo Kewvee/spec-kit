@@ -40,6 +40,7 @@ import secrets as _secrets
 from . import chat
 from . import conductor
 from . import dag as dag_mod
+from . import progress
 from . import team
 from .config import ConfigError, configured_checks, load_config, write_snapshot
 from .gate import LOOP_END, checks_only
@@ -77,6 +78,12 @@ GATES = ("plan", "land")
 UNRECORDED_ATTEMPT_CALLS = 3
 # How often the drive looks for the conductor's decision on a failed attempt.
 TRIAGE_POLL_SECONDS = 10
+
+
+def _waiting_for_quota(state: dict[str, Any], now: float | None = None) -> bool:
+    """An epic is waiting for its agent's usage limit to reset."""
+    now = time.time() if now is None else now
+    return any(e["status"] == "pending" and float(e.get("not_before") or 0) > now for e in state["epics"].values())
 
 
 def _triaging(state: dict[str, Any]) -> bool:
@@ -767,6 +774,8 @@ def answer(root: Path, question_id: str, text: str) -> tuple[int, dict[str, Any]
 
 
 def _ready(state: dict[str, Any], epic: dict[str, Any]) -> bool:
+    if float(epic.get("not_before") or 0) > time.time():
+        return False  # waiting for the agent's usage limit to reset
     return epic["status"] in ("pending", "running") and all(
         state["epics"][d]["status"] == "merged" for d in epic["depends_on"]
     )
@@ -970,6 +979,8 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                         log(root, "escalated", epic=epic_id, reason=epic["reason"])
                         continue
                     resumed = bool(epic.pop("resumed", False))
+                    after_quota = bool(epic.pop("not_before", None))
+                    epic["launched_at"] = time.time()  # the silence watchdog counts from here
                     if epic["status"] == "pending":
                         if not resumed or not epic["attempts"]:
                             epic["attempts"] += 1
@@ -981,16 +992,16 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                     reserved[epic_id] = cost
                     running[pool.submit(pipe_runner, root, dict(epic, _run=run_id(state)), config, integration)] = epic_id
                     log(root, "start", epic=epic_id, attempt=epic["attempts"], worktree=epic["worktree"],
-                        **({"resumed": True} if resumed else {}))
+                        **({"resumed": True} if resumed else {}), **({"after_quota": True} if after_quota else {}))
                 save_state(root, state)
             if halted and halted != state.get("halted"):
                 state["halted"] = halted
                 log(root, "halt", reason=halted)
                 save_state(root, state)
             if not running:
-                if _triaging(state):
+                if _triaging(state) or (_waiting_for_quota(state) and not halted):
                     save_state(root, state)
-                    time.sleep(TRIAGE_POLL_SECONDS)  # waiting for the conductor's decision
+                    time.sleep(TRIAGE_POLL_SECONDS)  # waiting for the conductor's decision, or a usage limit
                     continue
                 break
             done, _ = wait(list(running), timeout=TRIAGE_POLL_SECONDS if _triaging(state) else 60,
@@ -1005,6 +1016,10 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                     outcome = {"pipe": None, "exit_code": 1, "error": f"pipe runner crashed: {exc}"}
                 _settle(root, state, epic, outcome, config)
                 save_state(root, state)
+            try:
+                progress.watch(root, state, config)  # no running epic goes quiet for long
+            except Exception as exc:  # noqa: BLE001 - status lines must never stop the drive
+                log(root, "watchdog-error", error=str(exc)[:300])
 
     _block_dependents(root, state)
     save_state(root, state)
@@ -1014,6 +1029,7 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
 
 
 def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: dict[str, Any], config: dict[str, Any]) -> None:
+    progress.flush(root, epic=epic["id"])  # the developer's last held line goes out before the outcome
     pipe = outcome.get("pipe") or {}
     epic.pop("fresh_build", None)
     epic["run_id"] = outcome.get("run_id") or epic.get("run_id")
@@ -1045,7 +1061,13 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
         epic["status"] = "merged" if merged else "escalated"
         epic["reason"] = reason
         epic["finished_at"] = now_iso()
-        log(root, epic["status"], epic=epic["id"], reason=reason)
+        extra: dict[str, Any] = {}
+        if merged:
+            try:
+                extra["summary"] = epic_summary(root, state, epic)
+            except (OSError, ValueError, KeyError) as exc:
+                extra["summary_error"] = str(exc)[:200]
+        log(root, epic["status"], epic=epic["id"], reason=reason, **extra)
         return
     if pipe_status == "awaiting-human":
         # Only this developer waits; the slot frees and the rest of the team continues.
@@ -1102,6 +1124,10 @@ def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], no
             continue
         record = epic.get("triage") or {}
         decision = conductor.take_decision(root, epic["id"], record.get("attempt", epic["attempts"]))
+        if decision is None and record.get("kind") == "quota":
+            # Mechanical: wait for the reset. A decision the conductor already made still wins.
+            changed |= _wait_for_quota(root, epic, record, config, now)
+            continue
         if decision is None:
             waited = now - float(record.get("since", now))
             if conductor.is_live(root, now) and waited < config["conductor"]["decide_minutes"] * 60:
@@ -1125,6 +1151,68 @@ def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], no
         epic.update(status=status, reason=f"{epic.get('reason', '')}; {note}".strip("; "), finished_at=now_iso())
         log(root, status, epic=epic["id"], reason=epic["reason"], by=by, note=note)
     return changed
+
+
+def _wait_for_quota(root: Path, epic: dict[str, Any], record: dict[str, Any], config: dict[str, Any],
+                    now: float) -> bool:
+    """The agent hit its usage limit: wait for the reset, then resume. Not a failed attempt."""
+    waits = int(epic.get("quota_waits", 0))
+    detail = conductor.triage_detail(root, epic["id"])
+    conductor.close_triage(root, epic["id"])
+    epic.pop("triage", None)
+    if waits >= config["pipe"]["max_quota_waits"]:
+        note = (f"the agent hit its usage limit {waits + 1} times in a row; check the plan's limits, "
+                "then reset the epic")
+        epic.update(status="escalated", reason=f"{epic.get('reason', '')}; {note}".strip("; "), finished_at=now_iso())
+        log(root, "escalated", epic=epic["id"], reason=epic["reason"], by="policy", note=note)
+        return True
+    resume = conductor.quota_resume_at(f"{record.get('reason', '')}\n{detail}", now,
+                                       config["pipe"]["quota_wait_minutes"])
+    # The failed step resumes as it was; the attempt it used is given back.
+    epic.update(status="pending", reason="waiting for the agent's usage limit to reset", not_before=resume,
+                quota_waits=waits + 1, attempts=max(0, epic["attempts"] - 1))
+    until = datetime.fromtimestamp(resume, timezone.utc)
+    log(root, "quota-wait", epic=epic["id"], until=until.isoformat(timespec="minutes"),
+        until_hm=until.strftime("%H:%M UTC"), waits=waits + 1)
+    return True
+
+
+def epic_summary(root: Path, state: dict[str, Any], epic: dict[str, Any]) -> list[str]:
+    """The developer's last word on a merged epic: at most 5 short lines, the detail in a report file."""
+    feature = Path(epic["worktree"]) / epic["feature_dir"]
+    done, total = progress.task_counts(feature / "tasks.md")
+    pipe = _pipe_state(epic) or {}
+    history = pipe.get("history") or []
+    loops = int(pipe.get("iteration") or epic.get("iterations") or 0)
+    findings = sum(int((h.get("review") or {}).get("blocking", 0) or 0) for h in history)
+    decisions = team.decisions_for(root, epic["id"])
+    by_owner = sum(1 for d in decisions if d.get("decided_by") in ("product owner", "owner"))
+    report_dir = ensure_state_dir(root) / "reports" / run_id(state)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = report_dir / f"{epic['id']}.md"
+    lines = [f"# {epic['id']} · {epic['title']}", "", f"- Branch: `{epic['branch']}`",
+             f"- Merged: `{str(epic.get('merged_commit') or '')[:12]}`", f"- Tasks: {done} of {total} done",
+             f"- Attempts: {epic['attempts']}, build loops: {loops}", "", "## Gate and review, loop by loop", ""]
+    for entry in history:
+        review = entry.get("review") or {}
+        gate_word = "green" if entry.get("checks_passed") else "red"
+        review_word = (f", review: {review.get('blocking', 0)} blocking of {review.get('findings', 0)} findings"
+                       if review.get("valid") else "")
+        lines.append(f"- Loop {entry.get('iteration', '?')}: gate {gate_word}{review_word}")
+    lines += ["", "## Decisions", ""]
+    lines += [f"- **{d['id']}** ({d.get('decided_by', 'conductor')}): {d.get('question', '')} → {d.get('answer', '')}"
+              for d in decisions] or ["- none"]
+    report_path.write_text(mask_secrets("\n".join(lines)) + "\n", encoding="utf-8")
+    shown = report_path.relative_to(root)
+    review = f"review: {findings} findings fixed" if findings else "review: passed first time"
+    summary = [
+        f"🎉 {epic['id']} merged: {epic['title']}",
+        f"Built: {done} of {total} tasks" if total else "Built: see the report",
+        f"Checks: gate green on loop {max(loops, 1)} · {review}",
+        f"Decisions: {len(decisions)} ({by_owner} by the owner)",
+        f"Detail: `{shown}` · branch `{epic['branch']}`",
+    ]
+    return [progress.line(mask_secrets(text), 160) for text in summary]
 
 
 # ── status, report, land, reset ──────────────────────────────────────────────
@@ -1419,6 +1507,8 @@ def reset_epic(root: Path, config: dict[str, Any], epic_id: str) -> tuple[int, d
         conductor.close_triage(root, target)
         epic.pop("triage", None)
         epic.pop("timeouts", None)
+        epic.pop("quota_waits", None)
+        epic.pop("not_before", None)
         epic.update(status="pending", reason="reset by human", attempts=0, finished_at=None, fresh_build=has_pipe)
     reset = targets
     state.pop("halted", None)

@@ -445,8 +445,11 @@ feed the same journal, and the bridge posts them as the developer:
    - the current workflow step and loop;
    - the tasks ticked in `tasks.md`;
    - the files changed since the last line;
-   - the age of the last commit;
-   - the agent's last output line, masked.
+   - how long since anything changed.
+
+   *As built:* the agent's output is captured when its step ends, not while it
+   runs, so the watchdog uses the worktree (tasks, changed files, commits)
+   rather than the last output line.
 
    An example: `⏳ E3 still implementing: 9 of 14 tasks, 6 files changed, last output 2 min ago`.
 
@@ -457,11 +460,14 @@ feed the same journal, and the bridge posts them as the developer:
   whether to wait, give guidance, or stop and retry.
 - **Retry:** posted by the drive when it starts the next attempt, with the reason
   in a few words (§9's failure line, then `🔁 E3 retrying (attempt 2 of 3)`).
-- **Quota stall:** the agent's output matches a usage-limit or rate-limit message
-  (patterns kept with the permission patterns, checked against real logs before
-  release). The drive posts `⏸️ E3 paused: agent usage limit, resumes about
-  14:00` once, then nothing more until it resumes or the stall turns into a
-  failure.
+- **Quota stall:** an agent CLI exits as soon as it hits its usage limit, so the
+  attempt fails with that message at the end of its output (`kind: quota`,
+  patterns kept next to the permission patterns). The drive doesn't count it as
+  an attempt. It reads the reset time from the message, or waits
+  `pipe.quota_wait_minutes`, and resumes the failed step. It posts
+  `⏸️ E3 paused: agent usage limit, resumes about 14:00 UTC` once, and
+  `▶️ E3 resuming …` when it starts again. After `pipe.max_quota_waits` waits in
+  a row, the epic goes to the owner.
 
 ### Questions early, one at a time
 
@@ -568,7 +574,7 @@ pipe, and again in the live smoke test:
 4. **Trouble is reported fast:**
    - a stuck epic is reported within `chat.stuck_minutes` plus one tick;
    - a retry, within one minute of its decision;
-   - a quota stall, within one minute of its first matching output line.
+   - a quota stall, within one minute of the attempt it stopped.
 
    Each is reported once, not repeated every tick.
 5. **Short:** every progress line is a single line of at most
@@ -581,9 +587,11 @@ pipe, and again in the live smoke test:
 7. **Short ending:** the end-of-epic post is at most 5 lines and 700 characters.
    It has the outcome, the checks, the decisions and a link to the detail. When
    the report is longer, it is attached as a file.
-8. **Not noisy:** at most one progress line per minute per epic, except failures
-   and "needs the owner". Extra lines in that minute are folded into the next
-   one. A run of one epic for 2 hours posts roughly 15 to 40 lines, not hundreds.
+8. **Not noisy:** the developer's own lines (`chat post --status`) go out at most
+   one a minute. A quicker one is held, and the latest held line is posted when
+   the minute is up or the epic ends. The engine's step and loop lines always go
+   out, because criteria 2 and 3 require them. A run of one epic for 2 hours posts
+   roughly 15 to 40 lines, not hundreds.
 9. **One question per message:** every developer question posted to the chat is a
    single line, at most 280 characters, with one question mark and no list. A test
    files a numbered list of 3 questions in one file. It sees 3 separate queued

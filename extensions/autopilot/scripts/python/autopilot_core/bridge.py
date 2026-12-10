@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import chat, driver
+from . import chat, driver, progress
 from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name,  # noqa: F401
                         make_connector, token_source, uses_openbao)
 from .util import SECRET_PATTERNS, LockHeld, ensure_state_dir, mask_secrets, now_iso, read_json_lenient, write_json  # noqa: F401
@@ -311,8 +311,9 @@ class Bridge:
             text = f"_(from {str(message.get('at', ''))[:16].replace('T', ' ')} UTC, replayed)_\n{text}"
         meta = {"run": "", **message.get("meta", {}), "thread": message["thread"], "kind": message.get("kind", ""),
                 "author": message["author"], "id": message["id"]}
-        return Out(author=display_name(message["author"]), text=text,
-                   mention_owner=bool(message.get("mention_owner")), meta={k: v for k, v in meta.items() if v})
+        broadcast = bool(message.get("status")) and bool(self.config["chat"].get("broadcast_status", True))
+        return Out(author=display_name(message["author"]), text=text, mention_owner=bool(message.get("mention_owner")),
+                   meta={k: v for k, v in meta.items() if v}, broadcast=broadcast)
 
     def deliver(self) -> int:
         delivered = 0
@@ -453,7 +454,7 @@ def _digest(messages: list[dict[str, Any]]) -> dict[str, Any]:
         first = " ".join(message["text"].split())[:200]
         lines.append(f"• {chat.author_label(message['author'])}: {first}")
     last = messages[-1]
-    return {**last, "author": CONDUCTOR, "kind": "event", "text": "\n".join(lines),
+    return {**last, "author": CONDUCTOR, "kind": "event", "status": False, "text": "\n".join(lines),
             "mention_owner": any(m.get("mention_owner") for m in messages)}
 
 
@@ -495,6 +496,11 @@ def _message(thread: str, author: str, text: str, kind: str = "event", mention: 
     return {"thread": thread, "author": author, "text": text, "kind": kind, "mention_owner": mention, "meta": meta}
 
 
+def _status(thread: str, author: str, text: str, limit: int, mention: bool = False, **meta: Any) -> dict[str, Any]:
+    """A one-line status line: also shown in the channel (design/team-chat-v2.md §9)."""
+    return {**_message(thread, author, progress.line(text, limit), "status", mention, **meta), "status": True}
+
+
 def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], event: dict[str, Any]) -> list[dict[str, Any]]:
     """Scheduler events (``log.jsonl``) as journal messages.
 
@@ -511,6 +517,7 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
     reason = public_text(root, event.get("reason", ""), 300)  # may hold pipe stderr: never post it raw
     note = public_text(root, event.get("note", ""), 600)
     meta = {"run": run, "event": name, "epic": epic_id}
+    limit = progress.limit_of(config)
     if name == "planned" and event.get("run") == run:
         return [_message(run_key, CONDUCTOR, plan_text(config, state, root), "plan", True, **meta)]
     if name in ("approved", "rejected"):
@@ -535,20 +542,38 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
     label = f"{epic_id} ({epic['title']})"
     if name == "start":
         attempt = event.get("attempt") or 1
+        if event.get("after_quota"):
+            return [_status(epic_key, dev, f"▶️ {epic_id} resuming after the agent's usage limit reset", limit, **meta)]
         if event.get("resumed"):
-            return [_message(epic_key, dev, "Resuming with the product owner's answer.", **meta)]
+            return [_status(epic_key, dev, f"▶️ {epic_id} resuming with the product owner's answer", limit, **meta)]
         if attempt == 1:
-            return [_message(epic_key, dev, intro_text(epic, state), **meta)]
-        return [_message(epic_key, dev, f"Starting attempt {attempt}. I read this thread first, so I know what "
+            return [_status(epic_key, dev, f"🛠️ {epic_id} started: {epic['title']}", limit, **meta),
+                    _message(epic_key, dev, intro_text(epic, state), **meta)]
+        return [_status(epic_key, dev, f"🔁 {epic_id} attempt {attempt} started", limit, **meta),
+                _message(epic_key, dev, f"Starting attempt {attempt}. I read this thread first, so I know what "
                          "went wrong last time.", **meta)]
+    if name == "quota-wait":
+        return [_status(epic_key, dev, f"⏸️ {epic_id} paused: agent usage limit, resumes about "
+                        f"{event.get('until_hm', 'later')}", limit, **meta)]
     if name == "passed":
         return [_message(epic_key, dev, f"✅ The gate and the independent review passed after "
                          f"{event.get('iterations')} iteration(s). Handing it over to be merged.", **meta)]
     if name == "merged":
-        return [_message(epic_key, CONDUCTOR, f"🟢 Merged into the integration branch: {reason}.", **meta),
-                _message(run_key, CONDUCTOR, f"🟢 {label} merged.", **meta)]
+        summary = event.get("summary")
+        if isinstance(summary, list) and summary:
+            # The developer's last word: at most 5 short lines, the detail in a linked report.
+            text = "\n".join(public_text(root, str(line), 200) for line in summary[:5])
+            done = {**_message(epic_key, dev, text, "report", **meta), "status": True}
+        else:
+            done = _status(epic_key, dev, f"🎉 {epic_id} merged: {epic['title']}", limit, **meta)
+        return [done, _message(run_key, CONDUCTOR, f"🟢 {label} merged.", **meta)]
     if name == "attempt-failed":
-        return [_message(epic_key, dev, failure_text(root, event), **meta),
+        if event.get("kind") == "quota":
+            return []  # the quota-wait line follows: nothing failed that a person must look at
+        step = f" at {event.get('step')}" if event.get("step") else ""
+        return [_status(epic_key, dev, f"⚠️ {epic_id} attempt {event.get('attempt')} failed{step}: "
+                        f"{KIND_LINES.get(event.get('kind'), 'error')}; the conductor decides", limit, **meta),
+                _message(epic_key, dev, failure_text(root, event), **meta),
                 _message(run_key, CONDUCTOR, f"⚠️ {label}: attempt {event.get('attempt')} failed "
                          f"({KIND_LINES.get(event.get('kind'), 'error')}). I'm deciding what to do; "
                          "the epics that build on it wait.", **meta)]
@@ -563,7 +588,9 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
                              if state["epics"].get(d, {}).get("status") in ("failed", "escalated", "blocked"))
             text = (f"⚫ Not started: this epic builds on {deps or 'a dependency'}, which did not merge. "
                     f"When {deps or 'it'} is fixed and reset (`reset <EPIC>`), this epic is reset with it and starts.")
-            return [_message(epic_key, CONDUCTOR, text, **meta),
+            return [_status(epic_key, CONDUCTOR, f"⚫ {epic_id} blocked: {deps or 'a dependency'} did not merge",
+                            limit, **meta),
+                    _message(epic_key, CONDUCTOR, text, **meta),
                     _message(run_key, CONDUCTOR, f"⚫ {label} waits on {deps or 'a dependency'}, which did not merge.",
                              **meta)]
         head = "🛑 Stopped: I'm giving up on this epic" if name == "failed" else "🙋 This epic needs you"
@@ -571,7 +598,9 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
         text = f"{head}. {why}" + (f"\nLast failure: {reason}" if note and reason else "")
         if event.get("by") == "policy":
             text += "\n_(Decided by the fixed policy: no conductor session was open.)_"
-        return [_message(epic_key, CONDUCTOR, text, mention=True, **meta),
+        line = (f"🛑 {epic_id} stopped: {why}" if name == "failed" else f"🙋 {epic_id} needs you: {why}")
+        return [_status(epic_key, CONDUCTOR, line, limit, mention=True, **meta),
+                _message(epic_key, CONDUCTOR, text, **meta),
                 _message(run_key, CONDUCTOR, f"{'🛑' if name == 'failed' else '🙋'} {label} "
                          f"{'failed' if name == 'failed' else 'needs you'}: {why[:200]}", **meta)]
     if name == "question":
@@ -582,6 +611,7 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
 
 
 KIND_LINES = {
+    "quota": "the agent hit its usage limit",
     "infra": "the agent stopped without a result", "permissions": "the agent was not allowed to write files",
     "timeout": "it ran out of time", "paused": "the workflow paused", "gate-failed": "the gate failed it",
     "gate-escalated": "the gate handed it to a human",

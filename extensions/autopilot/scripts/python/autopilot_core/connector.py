@@ -60,6 +60,9 @@ class Out:
     text: str
     mention_owner: bool = False
     meta: dict[str, str] = field(default_factory=dict)
+    # A status line: a thread reply that is also shown in the channel (Slack
+    # "also send to channel"). Apps without that ignore it.
+    broadcast: bool = False
 
 
 @dataclass

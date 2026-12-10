@@ -2,6 +2,24 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.8] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 1 of 5 (`extensions/autopilot/design/team-chat-v2.md`): follow a running epic at a glance.
+
+### Added
+
+- **Status lines.** A running epic posts one line (at most `chat.status_max_chars`, 140) at every step and every gate and review loop. It also posts one when an attempt starts, fails, is retried or pauses. In Slack they are thread replies also sent to the channel (`chat.broadcast_status`). The `autopilot-epic` workflow (1.2.0) gets a `progress --step` hook before each agent step. Existing projects need `specify workflow add autopilot-epic` again.
+- **Silence watchdog and stuck check.** A running epic that goes `chat.progress_silence_minutes` (15) without a line gets one built from facts: the step, tasks ticked, files changed. After `chat.stuck_minutes` (30) with no change, it is reported as stuck and the conductor is told.
+- **The developer's own lines.** `autopilot.py chat post --status "<line>"`, at most one a minute. The developer is asked to post one after each task.
+- **One question at a time.** Questions are posted one per message (at most 280 characters, no lists) and in order, each after the previous one is answered. The conductor's live session sees only the question a developer is waiting on. A question file with a list is split. `autopilot.py chat ask` files one question right away and refuses two at once. The conductor's reply in the thread is cut to 280 characters; the full answer stays in `decisions.md`.
+- **Usage limits.** An attempt stopped by the agent's usage limit (`kind: quota`) doesn't count. The drive waits for the reset the agent named (or `pipe.quota_wait_minutes`) and resumes the failed step. After `pipe.max_quota_waits` waits, the epic goes to the owner.
+- **Short ending.** A merged epic ends with at most 5 lines from its developer and a report at `.specify/autopilot/reports/<run>/<EPIC>.md`.
+
+### Changed
+
+- A question for the product owner is one line that mentions them, with the options and the recommendation under it.
+- Agents' `thread.md` leaves out status lines.
+
 ## [1.4.5-autopilot.7] - 2026-12-02
 
 > **Experimental.** Personal fork release. Requested by a project owner who mistyped a random run ID in Slack.

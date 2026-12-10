@@ -123,6 +123,7 @@ For each `triage` item:
    | Situation | Decision |
    | --- | --- |
    | A transient failure (agent crash, network, rate limit) | `retry` |
+   | The agent hit its usage limit (`kind: quota`) | Nothing to decide: the drive waits for the reset by itself, without using an attempt, and posts when it resumes |
    | A first timeout (`kind: timeout`) | `retry` once. A second timeout means the epic is too big for `pipe.timeout_minutes`: `escalate`, so it gets split or the limit raised. Every timed-out attempt costs hours and a full set of agent calls |
    | The developer misunderstood something, or got stuck on a question you can settle | First `AP conductor say --epic <EPIC> --text "<guidance>"`. The next attempt reads it in `thread.md`. Then `retry` |
    | The agent was not allowed to write files or run commands (`kind: permissions`) | `escalate`. Retrying cannot help: the product owner must set `run.agent_permission_mode` (see `autopilot-config.yml`), then reset the epic |
@@ -135,6 +136,8 @@ For each `triage` item:
 ### A developer's question (`questions_for_conductor`)
 
 Answer it as `__SPECKIT_COMMAND_AUTOPILOT_LEAD__` describes: from the requirements, the constitution, your handbook and the decisions so far, consistently across all epics.
+
+Questions arrive **one at a time**, like a conversation. `watch` shows only the question each developer is waiting on; the next one is asked in the thread after you answer. Keep `--text` short, at most 280 characters, because it is posted in the thread as your reply. Put the reasoning in `--rationale`, which goes to `decisions.md`. Ask at most one short follow-up, and only when the answer depends on it.
 
 - An answer: `AP conductor answer <QUESTION_ID> --text "<the decision, stated so a developer can apply it>" --rationale "<why>"`. Add `--applies-to epic` when only that epic is affected. It becomes a team decision.
 - A product decision: hand it to the product owner with `AP conductor answer <QUESTION_ID> --owner --why "<why it is theirs>" --text "<your recommendation>" --option "<A: consequence>" --option "<B: consequence>"`. It then comes to you as `questions_for_human`.

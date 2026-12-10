@@ -33,11 +33,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import chat, conductor
+from . import chat, conductor, progress
 from . import spec as spec_mod
 from .gate import LOOP_END, _rel, ensure_pipe, pipe_dir, save_pipe
 from .questions import answered as _answered
-from .questions import load_questions
+from .questions import QUESTION_MAX, load_questions, shape_problem, split_questions
 from .questions import needs_human as _needs_human
 from .util import (
     ProcessLock,
@@ -58,26 +58,37 @@ Decide small things yourself and record them as assumptions (in research.md or
 the spec's Assumptions section). Ask the conductor when a wrong guess would be costly
 to undo: a contract another epic uses, the data model, public behavior,
 security, or requirements that seem to conflict. First check decisions.md: it may
-already be answered.
+already be answered. Ask early, as soon as you see the question, not at the end.
 
-To ask, write one JSON file per question to
-`.specify/autopilot/inbox/questions/<short-name>.json`, then continue with work
-the question does not block:
+Ask **one question at a time**, like a conversation: one short question (at most
+280 characters, one question mark, no numbered list). If you have several, ask
+them one per command; they are queued and asked in order, each after the
+previous one is answered. Put the background in --context, not in the question:
 
-```json
-{
-  "question": "One specific question.",
-  "context": "What you were doing, what you found, why it matters.",
-  "options": ["Option A", "Option B"],
-  "recommendation": "Your preferred option and why.",
-  "blocking": true
-}
+```bash
+python3 .specify/extensions/autopilot/scripts/python/autopilot.py chat ask "One specific question?" \\
+  --context "What you were doing, what you found, why it matters." \\
+  --option "Option A" --option "Option B" --recommend "Option A, because ..."
 ```
 
-Never ask in chat: nobody is reading it. The conductor's answers come back as tasks in
-tasks.md (and edits to spec.md for spec questions) and appear in decisions.md.
-Your question and the answer also appear in thread.md, your epic's conversation,
-which the product owner can follow and comment on.
+(Writing a JSON file per question to `.specify/autopilot/inbox/questions/<short-name>.json`
+with the keys question, context, options, recommendation and blocking also works.)
+Then continue with work the question does not block.
+
+The conductor's answers come back as tasks in tasks.md (and edits to spec.md for
+spec questions) and appear in decisions.md. Your questions and the answers also
+appear in thread.md, your epic's conversation, which the product owner follows.
+
+## Keeping the product owner posted
+
+After each task you finish in tasks.md, and when you find something worth knowing,
+post one short line (at most 140 characters) to your epic's thread:
+
+```bash
+python3 .specify/extensions/autopilot/scripts/python/autopilot.py chat post --status "Built the alert evaluator; 9 of 14 tasks done"
+```
+
+One line, plain facts, no reports: the detail is in your files and the gate report.
 """
 
 
@@ -270,31 +281,131 @@ def _say(project_root: Path, state: dict[str, Any], author: str, text: str, kind
                    meta={"epic": state.get("epic_id"), **meta}, mention_owner=mention)
 
 
-def _question_text(question: dict[str, Any]) -> str:
-    lines = [f"❓ **{question['id']}**: {question['question']}"]
-    if question.get("context"):
-        lines.append(f"Context: {question['context']}")
-    if question.get("options"):
-        lines.append("Options: " + "; ".join(str(o) for o in question["options"]))
-    if question.get("recommendation"):
-        lines.append(f"My recommendation: {question['recommendation']}")
-    return "\n".join(lines)
+def _question_line(question: dict[str, Any]) -> str:
+    """The developer's question as one short chat message; the context stays in the question file."""
+    text = f"❓ {question['id']}: {' '.join(question['question'].split())}"
+    pick = " ".join(str(question.get("recommendation", "")).split())
+    if pick and len(text) + len(pick) + 12 <= QUESTION_MAX:
+        text += f" I'd pick: {pick}"
+    return progress.line(text, QUESTION_MAX)
 
 
-def _ask_owner(project_root: Path, state: dict[str, Any], question: dict[str, Any], answer: dict[str, Any]) -> None:
+def _reply_line(question: dict[str, Any]) -> str:
+    """The conductor's answer, short; the full answer and rationale go to decisions.md."""
+    answer = question["answer"]
+    text = " ".join(str(answer.get("answer", "")).split())
+    if answer.get("decided_by") == "decision-log" and answer.get("decision_id"):
+        return progress.line(f"↩️ {question['id']}: already decided in {answer['decision_id']}: {text}", QUESTION_MAX)
+    who = " (product owner)" if answer.get("decided_by") == "product owner" else ""
+    return progress.line(f"✅ {question['id']}{who}: {text}", QUESTION_MAX)
+
+
+def _ask_owner(project_root: Path, state: dict[str, Any], question: dict[str, Any], answer: dict[str, Any],
+               config: dict[str, Any] | None = None) -> None:
+    """Hand a question to the product owner: one line that @mentions them, the detail under it."""
+    epic = state.get("epic_id") or "This epic"
+    progress.say(main_root(project_root), chat.pipe_thread(state), "conductor",
+                 f"❓ {epic} asks you: {question['question']}", epic=str(epic), source="engine", urgent=True,
+                 mention=True, limit=progress.limit_of(config))
     options = answer.get("options") or question.get("options") or []
-    lines = [f"**Product question {question['id']}** for you: {question['question']}"]
-    if question.get("context"):
-        lines.append(f"Context: {question['context']}")
+    lines = [f"**{question['id']}** is yours to decide."]
     if options:
         lines.append("Options: " + "; ".join(str(o) for o in options))
     if answer.get("recommendation"):
         lines.append(f"I recommend: {answer['recommendation']}")
     if answer.get("why"):
-        lines.append(f"Why it is yours to decide: {answer['why']}")
+        lines.append(f"Why it is yours: {answer['why']}")
     lines.append(f"Reply in this thread with your decision (or `answer {question['id']} <decision>`). "
                  "Only this developer waits; the rest of the team carries on.")
-    _say(project_root, state, "conductor", "\n".join(lines), "owner-question", question=question["id"], mention_owner=True)
+    _say(project_root, state, "conductor", "\n".join(lines), "owner-question", question=question["id"])
+
+
+def _ordered(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(questions, key=lambda q: (int(q.get("seq", 0) or 0), str(q.get("asked_at", "")), q["id"]))
+
+
+def _store(qdir: Path, question: dict[str, Any]) -> None:
+    write_json(qdir / f"{question['id']}.json", {k: v for k, v in question.items() if k != "answer"})
+
+
+def _converse(project_root: Path, state: dict[str, Any], qdir: Path, config: dict[str, Any] | None = None) -> None:
+    """Keep the thread a conversation: one question, its answer, then the next question.
+
+    Questions are posted in the order they were filed, and only once the one
+    before has its answer (or was handed to the product owner). Idempotent:
+    every step that may see a new question or answer calls it.
+    """
+    for question in _ordered(load_questions(qdir)):
+        if "posted" not in question:
+            continue  # filed before the queue existed: the old flow already posted it
+        changed = False
+        if not question["posted"]:
+            _say(project_root, state, chat.developer(state), _question_line(question), "question",
+                 question=question["id"])
+            question["posted"] = changed = True
+        if _answered(question):
+            if not question.get("reply_posted"):
+                _say(project_root, state, "conductor", _reply_line(question), "answer", question=question["id"])
+                question["reply_posted"] = changed = True
+        elif _needs_human(question):
+            if not question.get("owner_notified"):
+                _ask_owner(project_root, state, question, question["answer"] or {}, config)
+                question["owner_notified"] = changed = True
+        if changed:
+            _store(qdir, question)
+        if not _answered(question) and not _needs_human(question):
+            break  # in flight: the next question waits for this answer
+
+
+def _file_question(qdir: Path, qid: str, seq: int, body: dict[str, Any]) -> dict[str, Any]:
+    record = {"id": qid, "seq": seq, "asked_at": now_iso(), "posted": False, "reply_posted": False, **body}
+    write_json(qdir / f"{qid}.json", record)
+    return record
+
+
+def _next_seq(questions: list[dict[str, Any]]) -> int:
+    return max([int(q.get("seq", 0) or 0) for q in questions] + [0]) + 1
+
+
+def _developer_questions(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """One inbox file as one or more questions: a list of questions is split, one question each."""
+    parts = split_questions(data["question"])
+    single = len(parts) == 1
+    return [{
+        "blocking": data.get("blocking", True) is not False,
+        "question": part,
+        "context": str(data.get("context", "")),
+        "options": ([str(o) for o in data.get("options", [])] if isinstance(data.get("options"), list) else [])
+        if single else [],
+        "recommendation": str(data.get("recommendation", "")) if single else "",
+    } for part in parts]
+
+
+def ask(project_root: Path, config: dict[str, Any], text: str, context: str = "", options: list[str] | None = None,
+        recommendation: str = "", blocking: bool = True) -> dict[str, Any]:
+    """``chat ask``: file one question for the conductor now, queued behind any open one."""
+    problem = shape_problem(text)
+    if problem:
+        return {"ok": False, "error": problem}
+    feature_dir = spec_mod.resolve_feature_dir(project_root)
+    state = ensure_pipe(project_root, config, feature_dir)
+    if state["status"] in LOOP_END:
+        return {"ok": False, "error": f"this epic's pipe is {state['status']}; nothing more to ask"}
+    qdir = _questions_dir(project_root, feature_dir)
+    existing = load_questions(qdir)
+    counter = sum(1 for q in existing if "-Q" in q["id"]) + 1
+    qid = f"{spec_mod.feature_number(feature_dir)}-Q{counter}"
+    _file_question(qdir, qid, _next_seq(existing), {
+        "origin": "developer", "asked_by": "chat", "stage": "any", "blocking": blocking,
+        "question": " ".join(text.split()), "context": context.strip(), "options": [str(o) for o in options or []],
+        "recommendation": recommendation.strip(),
+    })
+    _converse(project_root, state, qdir, config)
+    ahead = [q["id"] for q in _ordered(load_questions(qdir))
+             if q["id"] != qid and not _answered(q) and not _needs_human(q) and "posted" in q]
+    return {"ok": True, "id": qid, "queued_behind": ahead,
+            "note": "The conductor answers in the thread; the answer reaches you as a team decision "
+                    "(decisions.md and a task) at your next step."}
 
 
 # ── questions ────────────────────────────────────────────────────────────────
@@ -306,16 +417,29 @@ def _questions_dir(project_root: Path, feature_dir: Path) -> Path:
     return path
 
 
-def _wait_for_conductor(project_root: Path, qdir: Path, config: dict[str, Any],
+def _wait_for_conductor(project_root: Path, state: dict[str, Any], qdir: Path, config: dict[str, Any],
                         waiting: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The conductor session is open: give it time to answer before the headless conductor does."""
+    """The conductor session is open: let it answer the questions one by one, in order.
+
+    Each question gets up to ``conductor.answer_minutes`` once it is asked; the
+    whole queue stays inside the consult step's hour. Whatever is left goes to
+    the headless conductor in one call.
+    """
     ids = {q["id"] for q in waiting}
-    # The consult step's own timeout (autopilot-epic workflow) is an hour.
-    deadline = time.time() + min(config["conductor"]["answer_minutes"], 50) * 60
+    per_question = config["conductor"]["answer_minutes"] * 60
+    overall = time.time() + 50 * 60  # the consult step's own timeout (autopilot-epic workflow) is an hour
+    head, head_since = None, time.time()
     remaining = waiting
-    while remaining and time.time() < deadline and conductor.is_live(main_root(project_root)):
+    while remaining and conductor.is_live(main_root(project_root)):
         _sleep(ANSWER_POLL_SECONDS)
+        _converse(project_root, state, qdir, config)
         remaining = [q for q in load_questions(qdir) if q["id"] in ids and not _answered(q) and not _needs_human(q)]
+        current = next((q["id"] for q in _ordered(remaining) if q.get("posted", True)), None)
+        if current != head:
+            head, head_since = current, time.time()
+        now = time.time()
+        if now >= overall or now - head_since >= per_question:
+            break
     return remaining
 
 
@@ -338,8 +462,8 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
         for match in MARKER_RE.finditer(spec_path.read_text(encoding="utf-8")):
             qid = f"{number}-S{hashlib.sha256(match.group(0).encode()).hexdigest()[:6]}"
             if qid not in known:
-                write_json(qdir / f"{qid}.json", {
-                    "id": qid, "origin": "spec", "asked_by": "specify", "stage": stage, "asked_at": now_iso(),
+                _file_question(qdir, qid, _next_seq(load_questions(qdir)), {
+                    "origin": "spec", "asked_by": "specify", "stage": stage,
                     "blocking": True, "question": match.group(1).strip() or "Unspecified clarification in spec.md",
                     "context": f"Marker left in {_rel(project_root, spec_path)}", "marker": match.group(0),
                 })
@@ -357,16 +481,12 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
                 problems.append(f"{path.name}: {exc}")
                 path.rename(path.with_suffix(".invalid"))
                 continue
-            counter += 1
-            qid = f"{number}-Q{counter}"
-            write_json(qdir / f"{qid}.json", {
-                "id": qid, "origin": "developer", "asked_by": stage, "stage": stage, "asked_at": now_iso(),
-                "blocking": data.get("blocking", True) is not False,
-                "question": data["question"].strip(),
-                "context": str(data.get("context", "")),
-                "options": [str(o) for o in data.get("options", [])] if isinstance(data.get("options"), list) else [],
-                "recommendation": str(data.get("recommendation", "")),
-            })
+            # A file with a list of questions becomes one question each, asked in order.
+            for body in _developer_questions(data):
+                counter += 1
+                qid = f"{number}-Q{counter}"
+                _file_question(qdir, qid, _next_seq(load_questions(qdir)),
+                               {"origin": "developer", "asked_by": stage, "stage": stage, **body})
             path.unlink()
 
     if problems:
@@ -385,8 +505,6 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
     }
     questions = load_questions(qdir)
     for question in questions:
-        if question["id"] not in {q["id"] for q in existing}:
-            _say(project_root, state, chat.developer(state), _question_text(question), "question", question=question["id"])
         if question.get("answer") is None:
             decision = decisions.get(_normalise_question(question["question"]))
             if decision:
@@ -394,8 +512,8 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
                     "answer": decision["answer"], "rationale": f"Already decided in {decision['id']}.",
                     "decided_by": "decision-log", "decision_id": decision["id"],
                 })
-                _say(project_root, state, "conductor", f"{question['id']}: already decided in {decision['id']}: "
-                     f"{decision['answer']}", "answer", question=question["id"], decision=decision["id"])
+    # One question at a time, in order; repeats get their logged answer in turn.
+    _converse(project_root, state, qdir, config)
     questions = load_questions(qdir)
 
     if len(questions) > config["pipe"]["max_questions"]:
@@ -406,7 +524,7 @@ def collect(project_root: Path, config: dict[str, Any], stage: str) -> dict[str,
 
     open_questions = [q for q in questions if not _answered(q) and not _needs_human(q)]
     if open_questions and conductor.is_live(main_root(project_root)):
-        open_questions = _wait_for_conductor(project_root, qdir, config, open_questions)
+        open_questions = _wait_for_conductor(project_root, state, qdir, config, open_questions)
     if open_questions:
         state["consults"] = state.get("consults", 0) + 1
         state["lead_tree"] = tree_fingerprint(project_root)
@@ -477,7 +595,8 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
                 )
             question["applied"] = True
             applied.append(question["id"])
-            if answer.get("decided_by") != "decision-log":
+            if answer.get("decided_by") != "decision-log" and "reply_posted" not in question:
+                # Filed before the question queue: post the decision the old way.
                 who = WHO.get(str(answer.get("decided_by", "lead")), str(answer.get("decided_by", "lead")))
                 why = f" Why: {answer['rationale']}" if answer.get("rationale") and who != "product owner" else ""
                 # The conductor records every decision; the product owner's own words are posted by them.
@@ -486,9 +605,9 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
                      question=question["id"], decision=decision_id)
         elif _needs_human(question):
             waiting.append(question)
-            if question.get("owner_notified"):
-                continue
-            _ask_owner(project_root, state, question, question["answer"] or {})
+            if question.get("owner_notified") or "posted" in question:
+                continue  # notified, or notified in turn by _converse below
+            _ask_owner(project_root, state, question, question["answer"] or {}, config)
             question["owner_notified"] = True
         else:
             question["lead_attempts"] = question.get("lead_attempts", 0) + 1
@@ -496,8 +615,9 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
                 why = {"needs_human": True, "why": "the conductor did not answer it twice"}
                 write_json(qdir / f"{question['id']}.answer.json", why)
                 waiting.append(question)
-                _ask_owner(project_root, state, question, why)
-                question["owner_notified"] = True
+                if "posted" not in question:
+                    _ask_owner(project_root, state, question, why, config)
+                    question["owner_notified"] = True
         stored = {k: v for k, v in question.items() if k != "answer"}
         write_json(qdir / f"{question['id']}.json", stored)
 
@@ -510,6 +630,8 @@ def record(project_root: Path, config: dict[str, Any], stage: str) -> dict[str, 
         state.update(status="awaiting-human", reason="waiting for the product owner: "
                      + "; ".join(f"{q['id']}: {q['question']}" for q in waiting))
     save_pipe(project_root, feature_dir, state)
+    # The thread reads question, answer, question, answer, even when one call answered them all.
+    _converse(project_root, state, qdir, config)
     # The next developer step must already see the decisions just made.
     refresh_context(project_root, state.get("epic_id"), chat.pipe_thread(state))
     return {

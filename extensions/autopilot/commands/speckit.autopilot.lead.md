@@ -66,6 +66,8 @@ An answer:
 }
 ```
 
+Keep `answer` short, at most 280 characters: it is posted in the epic's thread as your reply, one answer after each question. The reasoning goes in `rationale`, which goes to `decisions.md`.
+
 `applies_to` is `program` when other epics must follow it too (most interface, naming and convention answers), or `epic` when only this epic is affected.
 
 A question for the product owner:

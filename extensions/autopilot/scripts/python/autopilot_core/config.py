@@ -56,6 +56,10 @@ DEFAULTS: dict[str, Any] = {
         "max_attempts": 3,
         # Questions one developer may raise before the epic counts as under-specified.
         "max_questions": 8,
+        # An attempt stopped by the agent's usage limit waits for the limit to reset
+        # (this long when the agent did not say when) and does not count as an attempt.
+        "quota_wait_minutes": 30,
+        "max_quota_waits": 6,
     },
     "run": {
         "max_parallel": 2,
@@ -114,6 +118,15 @@ DEFAULTS: dict[str, Any] = {
         "provider": "none",
         "poll_seconds": 20,
         "max_posts_per_minute": 20,
+        # Status lines: one line each, also sent to the channel (Slack), so the owner
+        # follows the team at a glance; detail stays in the thread.
+        "status_max_chars": 140,
+        "broadcast_status": True,
+        # Silence limit: the longest a running epic may go without a status line
+        # before the drive posts one built from facts (step, tasks, changed files).
+        "progress_silence_minutes": 15,
+        # No ticked task and no changed file for this long: report the epic as stuck.
+        "stuck_minutes": 30,
         "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN",
                   "openbao_path": "", "openbao_field": "token"},
         "discord": {"forum_channel_id": "", "owner_id": "", "token_env": "DISCORD_BOT_TOKEN",
@@ -255,6 +268,8 @@ def _validate(config: dict[str, Any], path: Path) -> None:
         ("gate", "check_timeout_seconds"),
         ("conductor", "answer_minutes"),
         ("conductor", "decide_minutes"),
+        ("pipe", "quota_wait_minutes"),
+        ("pipe", "max_quota_waits"),
     ):
         value = config[section][key]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -289,10 +304,15 @@ def _validate(config: dict[str, Any], path: Path) -> None:
     chat = config["chat"]
     if not isinstance(chat, dict) or chat.get("provider") not in ("none", "slack", "discord"):
         raise ConfigError(f"{path}: chat.provider must be none, slack or discord")
-    for key in ("poll_seconds", "max_posts_per_minute"):
+    for key in ("poll_seconds", "max_posts_per_minute", "progress_silence_minutes", "stuck_minutes"):
         value = chat.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ConfigError(f"{path}: chat.{key} must be a positive integer")
+    limit = chat.get("status_max_chars")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 60 <= limit <= 280:
+        raise ConfigError(f"{path}: chat.status_max_chars must be a whole number from 60 to 280")
+    if not isinstance(chat.get("broadcast_status"), bool):
+        raise ConfigError(f"{path}: chat.broadcast_status must be true or false")
     for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field")),
                            ("discord", ("forum_channel_id", "owner_id", "token_env", "openbao_path", "openbao_field"))):
         section = chat.get(provider)

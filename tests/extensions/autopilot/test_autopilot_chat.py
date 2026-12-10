@@ -165,7 +165,7 @@ def test_a_run_is_mirrored_and_the_owner_approves_and_answers_in_chat(make_proje
     bridge.tick()
     e1_ref, e1 = app.thread_by_title("E1 · Epic alpha")
     texts = [m.text for m in e1["messages"]]
-    assert any("Product question" in t and "Which export format?" in t for t in texts)
+    assert any("asks you" in t and "Which export format?" in t for t in texts)
     assert any(m.mention_owner for m in e1["messages"])
     assert e1["tags"] == ["epic", "needs-owner"]
     _, e2 = app.thread_by_title("E2 · Epic beta")

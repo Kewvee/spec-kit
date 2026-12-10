@@ -111,6 +111,8 @@ class SlackConnector:
         }
         if thread:
             payload["thread_ts"] = thread
+            if message.broadcast:
+                payload["reply_broadcast"] = True
         return payload
 
     def open_thread(self, title: str, status: str, tags: list[str], first: Out) -> str:
@@ -130,6 +132,7 @@ class SlackConnector:
         for chunk in split_text(message.text, MAX_TEXT):
             data = self._call("chat.postMessage", self._message(message, thread, chunk))
             refs.append(str(data.get("ts", "")))
+            # Only the first part mentions the owner or shows in the channel.
             message = Out(author=message.author, text="", mention_owner=False, meta=message.meta)
         return refs
 

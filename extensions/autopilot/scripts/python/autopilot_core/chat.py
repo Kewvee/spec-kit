@@ -15,6 +15,7 @@ Writing here never touches the network: a chat outage never stops the team.
 One JSON object per line::
 
     {"id", "at", "thread", "author", "kind", "text", "meta", "mention_owner",
+     "status": true,                     # only on status lines: also sent to the channel
      "origin": {"provider", "ref"}}      # origin: only on messages from the chat app
 
 ``author`` is a role (``lead``, ``dev-<EPIC>``, ``reviewer``, ``autopilot``,
@@ -37,7 +38,7 @@ CHAT_DIR = "chat"
 CONTEXT_LIMIT = 80   # messages rendered into an agent's thread.md
 CONTEXT_CLIP = 1500  # characters per message in thread.md
 KINDS = ("plan", "approval", "event", "question", "answer", "owner-question", "decision", "gate", "review",
-         "report", "note", "reply")
+         "report", "note", "reply", "status")
 
 
 def main_root(project_root: Path) -> Path:
@@ -108,8 +109,12 @@ def post(
     meta: dict[str, Any] | None = None,
     mention_owner: bool = False,
     origin: dict[str, str] | None = None,
+    status: bool = False,
 ) -> dict[str, Any]:
-    """Append one message to a thread journal. No network: the bridge delivers it."""
+    """Append one message to a thread journal. No network: the bridge delivers it.
+
+    ``status`` marks a one-line status line, which the bridge also sends to the channel.
+    """
     record: dict[str, Any] = {
         "id": _message_id(),
         "thread": thread,
@@ -119,6 +124,8 @@ def post(
         "meta": {k: str(v) for k, v in (meta or {}).items() if v not in (None, "")},
         "mention_owner": mention_owner,
     }
+    if status:
+        record["status"] = True
     if origin:
         record["origin"] = origin
     append_jsonl(thread_path(root, thread), record)
@@ -183,6 +190,8 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
         lines += [f"- {_stamp(n)}: {' '.join(n['text'].split())[:CONTEXT_CLIP]}" for n in team_notes]
         lines.append("")
     lines += ["## This epic, oldest first", ""]
+    # Status lines are for the people following along; the developer has the real thing.
+    messages = [m for m in messages if m.get("kind") != "status"]
     if not messages:
         lines.append("_Nothing yet: you are the first to work on this epic._")
     shown = messages[-CONTEXT_LIMIT:]

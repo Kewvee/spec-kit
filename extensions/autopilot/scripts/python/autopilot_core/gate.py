@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from . import chat
+from . import progress
 from . import spec as spec_mod
 from .config import configured_checks
 from .questions import open_blocking, questions_dir
@@ -462,6 +463,7 @@ def run_gate(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
     output["status"] = state["status"]
     output["reason"] = state["reason"]
     _say_gate(project_root, state, iteration, checks, entry, output)
+    _progress_gate(project_root, config, state, checks, entry, output)
     return output
 
 
@@ -483,6 +485,23 @@ def _say_gate(project_root: Path, state: dict[str, Any], iteration: int, checks:
         if state["status"] in TERMINAL:
             text += f" Pipe {state['status']}: {state['reason']}"
     _say(project_root, state, "autopilot", text + f" Report: `{output['report']}`", "gate", iteration=iteration)
+
+
+def _progress_gate(project_root: Path, config: dict[str, Any], state: dict[str, Any], checks: list[CheckResult],
+                   entry: dict[str, Any], output: dict[str, Any]) -> None:
+    epic = state.get("epic_id") or "Epic"
+    loop = progress.loop_label(state)
+    if output["checks_passed"]:
+        nxt = "review next" if output.get("review_args") else "done"
+        text = f"✅ {epic} gate {loop}: green, {nxt}"
+    else:
+        failing = [c.name for c in checks if not c.passed]
+        added = len(entry.get("appended_tasks") or [])
+        text = f"❌ {epic} gate {loop}: red ({', '.join(failing)})" + (f", {added} fix tasks added" if added else "")
+        if state["status"] in TERMINAL:
+            text += f"; {state['status']}"
+    progress.pipe_say(project_root, state, config, text, step="gate", loop=loop,
+                      urgent=state["status"] in TERMINAL)
 
 
 # ── decide ───────────────────────────────────────────────────────────────────
@@ -539,9 +558,12 @@ def decide(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
         "blocking": len(blocking),
         "findings": len(review.get("findings", [])),
     }
+    loop = progress.loop_label(state)
     if not blocking:
         _say(project_root, state, "reviewer", f"Review of iteration {iteration}: passed. {review.get('summary', '')}".strip(),
              "review", iteration=iteration)
+        progress.pipe_say(project_root, state, config, f"🔍 {state.get('epic_id') or 'Epic'} review {loop}: passed",
+                          step="review", loop=loop)
         if review["verdict"] == "fail":
             entry["review"]["note"] = "declared fail without blocker/major findings; treated as pass"
         _finish(state, "passed", f"gate and independent review passed on iteration {iteration}")
@@ -566,6 +588,10 @@ def decide(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
                    else "sent back as fix tasks")
         _say(project_root, state, "reviewer", f"Review of iteration {iteration}: {len(blocking)} blocking finding(s), "
              f"{outcome}.\n{listed}", "review", iteration=iteration)
+        short = "fixing them" if state["status"] not in TERMINAL else state["status"]
+        progress.pipe_say(project_root, state, config,
+                          f"🔍 {state.get('epic_id') or 'Epic'} review {loop}: {len(blocking)} findings, {short}",
+                          step="review", loop=loop, urgent=state["status"] in TERMINAL)
     save_pipe(project_root, feature_dir, state)
     return {"finished": state["status"] in LOOP_END, "status": state["status"], "reason": state["reason"]}
 
