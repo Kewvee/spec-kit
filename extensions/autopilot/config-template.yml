@@ -106,6 +106,10 @@ chat:
   # approve both gates there with an exact written reply. none: off.
   # Set up with /speckit.autopilot.chat. Never put a token in this file.
   provider: none
+  # How your replies reach the team. auto: Slack Socket Mode when an app-level
+  # token is set (pushed within a second; an outbound connection only, no public
+  # URL), otherwise polling every poll_seconds. socket or poll forces one.
+  transport: auto
   poll_seconds: 20
   max_posts_per_minute: 20
   # Status lines: one line each (at most this many characters) at every step and
@@ -128,6 +132,12 @@ chat:
     # (e.g. spec-kit/autopilot/slack). When set, OpenBao is the only source.
     openbao_path: ""
     openbao_field: token
+    # Socket Mode: the Conductor app's app-level token (xapp-..., scope
+    # connections:write): $SLACK_APP_TOKEN, ~/.config/specify/autopilot/slack-app-token,
+    # or OpenBao (app_openbao_path, field app_openbao_field).
+    app_token_env: SLACK_APP_TOKEN
+    app_openbao_path: ""
+    app_openbao_field: app_token
     # Optional: one Slack app per role, so you can @mention the Reviewer or the
     # Developer (manifests in chat/). The token above is the Conductor's app. A
     # role without a token of its own posts through it under its name. Only IDs

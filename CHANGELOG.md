@@ -2,6 +2,21 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.11] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 4 of 5: Slack Socket Mode.
+
+### Added
+
+- **Socket Mode.** With an app-level token (`xapp-…`, scope `connections:write`) from `$SLACK_APP_TOKEN`, `~/.config/specify/autopilot/slack-app-token` or OpenBao (`chat.slack.app_openbao_path`), the owner's messages are pushed to the bridge within a second (`chat.transport: auto`, or `socket` / `poll` to force one). It is an outbound `wss://` connection only, with certificates verified: no public URL, nothing listening. The connection URL must be on `slack.com`. Every envelope is acknowledged before any work, events are deduplicated, and each owner message is handled once whether pushed or polled. After a refresh or a drop the bridge reconnects with back-off and catches up by polling. After 3 failed connects it polls for 10 minutes; with a rejected app token it polls until restarted.
+- A minimal WebSocket client (`autopilot_core/websocket.py`), standard library only: handshake check, masked client frames, fragments, ping/pong, close, and a 1 MiB frame limit.
+- Pushed events count only when the owner wrote them: same user, same workspace, the project channel or a direct message to the Conductor's app, and no bots, edits or deletions.
+- The Conductor's manifest enables Socket Mode with the `message.groups`, `message.im` and `app_mention` events (`app_mentions:read`, `im:history`). `chat check` and `health.json` report the transport.
+
+### Security
+
+- The app-level token is masked like the bot tokens, refused in config, and hidden from every process the autopilot starts, as are the role apps' token variables.
+
 ## [1.4.5-autopilot.10] - 2026-12-10
 
 > **Experimental.** Personal fork release. Team chat v2, step 3 of 5: one Slack app per role, routed by real @mentions.

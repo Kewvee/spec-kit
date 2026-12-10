@@ -119,8 +119,10 @@ class SlackConnector:
         return payload
 
     def whoami(self) -> str:
-        """This app's bot user ID (what an @mention of it carries)."""
-        return str(self._call("auth.test", {}).get("user_id", ""))
+        """This app's bot user ID (what an @mention of it carries); also learns the workspace ID."""
+        identity = self._call("auth.test", {})
+        self.team_id = str(identity.get("team_id", ""))
+        return str(identity.get("user_id", ""))
 
     def open_header(self, title: str, status: str, tags: list[str], first: Out) -> str:
         """Only the thread's header message, posted by this (the Conductor's) app so it can edit it later."""

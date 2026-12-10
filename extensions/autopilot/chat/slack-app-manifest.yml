@@ -4,8 +4,19 @@
 # OpenBao, ~/.config/specify/autopilot/slack-token (mode 600) or $SLACK_BOT_TOKEN,
 # and invite the bot to the project's channel (/invite @spec-kit autopilot).
 #
+# This is the Conductor's app: it listens for the whole team and opens the threads.
+#
+# Socket Mode (optional, recommended): your replies reach the team within a second
+# instead of within poll_seconds. It is an outbound connection only: no public URL,
+# nothing listening on your machine. Under Basic Information -> App-Level Tokens,
+# generate a token with the scope connections:write (xapp-...) and store it like
+# the bot token: OpenBao (chat.slack.app_openbao_path), $SLACK_APP_TOKEN or
+# ~/.config/specify/autopilot/slack-app-token (mode 600). It can only open the
+# connection: it cannot read or post. Without it, the bridge polls.
+#
 # Scopes are for a private channel (recommended): reading a private channel's
-# replies needs only groups:history. For a public channel, add channels:history.
+# replies needs only groups:history (events: message.groups). For a public
+# channel, add channels:history and the message.channels event.
 # token_rotation_enabled stays false: the bridge does not refresh Slack tokens
 # (rotate by replacing the token; see the OpenBao section of the docs).
 display_information:
@@ -25,7 +36,15 @@ oauth_config:
       # Agents attach reports and screenshots to their thread (masked, at most 1 MiB).
       # Without it, an attachment is posted as a text line naming the file instead.
       - files:write
+      # Socket Mode: hear @mentions and direct messages to the Conductor.
+      - app_mentions:read
+      - im:history
 settings:
+  event_subscriptions:
+    bot_events:
+      - message.groups
+      - message.im
+      - app_mention
   org_deploy_enabled: false
-  socket_mode_enabled: false
+  socket_mode_enabled: true
   token_rotation_enabled: false

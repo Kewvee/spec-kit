@@ -270,6 +270,22 @@ def role_token(role: str, chat_config: dict[str, Any], bao_http: Http | None = N
     return token or None
 
 
+def app_token(chat_config: dict[str, Any], bao_http: Http | None = None) -> str | None:
+    """The Conductor app's app-level token for Socket Mode, or None (then the bridge polls)."""
+    slack = chat_config.get("slack", {})
+    if str(slack.get("app_openbao_path") or "").strip():
+        from .openbao import fetch_token
+
+        borrowed = {**chat_config, "slack": {**slack, "openbao_path": slack["app_openbao_path"],
+                                             "openbao_field": slack.get("app_openbao_field") or "app_token"}}
+        token, _ = fetch_token(borrowed, "slack", bao_http)
+        return token
+    env_name = str(slack.get("app_token_env") or "").strip()
+    if env_name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name) and os.environ.get(env_name, "").strip():
+        return os.environ[env_name].strip()
+    return (read_private_file("slack-app-token", what="slack app-level token", missing_ok=True) or "").strip() or None
+
+
 def role_token_source(role: str, chat_config: dict[str, Any]) -> str:
     section = chat_config.get("slack", {}).get("roles", {}).get(role) or {}
     if str(section.get("openbao_path") or "").strip():

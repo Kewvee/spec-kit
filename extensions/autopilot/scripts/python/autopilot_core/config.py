@@ -116,6 +116,9 @@ DEFAULTS: dict[str, Any] = {
     # ~/.config/specify/autopilot/<provider>-token.
     "chat": {
         "provider": "none",
+        # How replies reach the team: "auto" uses Slack Socket Mode (pushed at once, outbound
+        # connection only) when an app-level token is set, else polling; "socket" or "poll" forces one.
+        "transport": "auto",
         "poll_seconds": 20,
         "max_posts_per_minute": 20,
         # Status lines: one line each, also sent to the channel (Slack), so the owner
@@ -129,6 +132,9 @@ DEFAULTS: dict[str, Any] = {
         "stuck_minutes": 30,
         "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN",
                   "openbao_path": "", "openbao_field": "token",
+                  # Socket Mode: the Conductor's app-level token (xapp-..., scope connections:write).
+                  # It only opens the outbound connection; it cannot read or post.
+                  "app_token_env": "SLACK_APP_TOKEN", "app_openbao_path": "", "app_openbao_field": "app_token",
                   # One Slack app per role, so each can be @mentioned. The bot token above is
                   # the Conductor's. A role without a token of its own posts through the
                   # Conductor's app under its name, as before. Only IDs and references here.
@@ -343,7 +349,10 @@ def _validate(config: dict[str, Any], path: Path) -> None:
                                   "config (use OpenBao, the token_env variable or the token file)")
         if section.get("user_id") and not re.fullmatch(r"[UWB][A-Z0-9]{6,}", section["user_id"]):
             raise ConfigError(f"{path}: chat.slack.roles.{role}.user_id should be the bot's member ID (U0123ABCD)")
-    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field")),
+    if chat.get("transport") not in ("auto", "socket", "poll"):
+        raise ConfigError(f"{path}: chat.transport must be auto, socket or poll")
+    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field",
+                                      "app_token_env", "app_openbao_path", "app_openbao_field")),
                            ("discord", ("forum_channel_id", "owner_id", "token_env", "openbao_path", "openbao_field"))):
         section = chat.get(provider)
         if isinstance(section, dict):
@@ -378,7 +387,7 @@ def _validate(config: dict[str, Any], path: Path) -> None:
 
 # Token shapes that must never be in a config file: Slack, Discord bot, OpenBao/Vault tokens, UUIDs (secret IDs).
 _SECRET_SHAPES = re.compile(
-    r"^(?:xox[a-z]-|hv[sbr]\.|[sb]\.[A-Za-z0-9]{20,}$)"
+    r"^(?:xox[a-z]-|xapp-|hv[sbr]\.|[sb]\.[A-Za-z0-9]{20,}$)"
     r"|^[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}$"
     r"|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )

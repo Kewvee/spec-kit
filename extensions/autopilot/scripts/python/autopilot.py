@@ -235,7 +235,9 @@ def main(argv: list[str] | None = None) -> int:
         root = repo_root(Path.cwd())
         config = load_config(root)
         # Only the bridge reads a chat token (in this process); no agent, check or test run gets it.
-        hide_env(*(str(config["chat"][p].get("token_env") or "") for p in ("slack", "discord")))
+        hide_env(*(str(config["chat"][p].get("token_env") or "") for p in ("slack", "discord")),
+                 str(config["chat"]["slack"].get("app_token_env") or ""),
+                 *(str((r or {}).get("token_env") or "") for r in config["chat"]["slack"].get("roles", {}).values()))
         if args.command == "preflight":
             return _emit(*driver.preflight(root, config, args.requirements, args.baseline))
         if args.command == "plan-check":

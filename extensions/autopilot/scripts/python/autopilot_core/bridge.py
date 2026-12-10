@@ -94,6 +94,8 @@ class Bridge:
         # The Reviewer's and the Developer's own apps (Slack), so each can be @mentioned.
         self.roles: dict[str, Connector] = dict(roles or {})
         self.bot_roles: dict[str, str] | None = None  # bot user ID -> role, learned once
+        self.owner_team = ""  # the workspace, once known: a message from another one never counts
+        self.socket: Any = None  # Socket Mode, when it is on
         self.provider = connector.name
         self.owner_id = str(config["chat"][self.provider].get("owner_id", "")).strip()
         self.clock = clock
@@ -122,7 +124,7 @@ class Bridge:
 
     # ── one tick ─────────────────────────────────────────────────────────
 
-    def tick(self) -> dict[str, Any]:
+    def tick(self, listen: bool = True) -> dict[str, Any]:
         if self.needs_replay_confirmation():
             confirmed = read_json_lenient(self.path)
             if isinstance(confirmed, dict) and confirmed.get("replay_confirmed"):
@@ -141,7 +143,7 @@ class Bridge:
         if self.clock() >= self.backoff_until:
             try:
                 self.soft_errors = []
-                handled = self.listen()
+                handled = self.listen() if listen else 0
                 delivered = self.deliver()
                 self.last_error = "; ".join(self.soft_errors)[:1000]
                 self.state["last_ok_at"] = now_iso()
@@ -280,12 +282,62 @@ class Bridge:
                     else "The reviewer reads this at the next review.")
         return key, roles, note
 
-    def handle(self, key: str, thread_ref: str | None, message: Inbound) -> None:
+    def _seen(self, ref: str) -> bool:
+        """Each owner message is handled once, whether it came pushed (Socket Mode) or polled."""
+        seen = self.state.setdefault("seen_refs", [])
+        if ref in seen:
+            return True
+        self.state["seen_refs"] = [*seen[-1999:], ref]
+        return False
+
+    def on_event(self, event: dict[str, Any]) -> bool:
+        """A Slack event pushed over Socket Mode. Only the owner's own written messages count."""
+        if event.get("type") not in ("message", "app_mention") or not self.owner_id:
+            return False
+        if event.get("bot_id") or event.get("app_id") or event.get("subtype") not in (None, "", "thread_broadcast",
+                                                                                         "file_share"):
+            return False  # bots, edits, deletions, joins: never
+        if str(event.get("user", "")) != self.owner_id:
+            return False
+        if not self.owner_team and hasattr(self.connector, "whoami"):
+            try:
+                self.connector.whoami()
+                self.owner_team = str(getattr(self.connector, "team_id", "") or "")
+            except ConnectorError:
+                pass
+        if self.owner_team and event.get("team") and event.get("team") != self.owner_team:
+            return False  # the same user ID in another workspace is someone else
+        state = read_json_lenient(ensure_state_dir(self.root) / "state.json")
+        if not isinstance(state, dict):
+            return False
+        run_key = chat.run_thread(driver.run_id(state))
+        ts, thread_ts = str(event.get("ts", "")), str(event.get("thread_ts") or "")
+        inbound = Inbound(ref=ts, author_id=self.owner_id, is_bot=False, text=str(event.get("text", "")))
+        if event.get("channel_type") == "im":
+            self.handle(run_key, None, inbound, direct=True)  # a DM to a role app: for the Conductor
+            return True
+        if str(event.get("channel", "")) != str(getattr(self.connector, "channel", "")):
+            return False
+        if thread_ts and thread_ts != ts:
+            key = next((k for k, info in self.state["threads"].items() if info.get("ref") == thread_ts), None)
+            if key is None:
+                return False  # a thread that is not the team's
+            self.handle(key, thread_ts, inbound)
+        else:
+            self.handle(run_key, None, inbound)
+        self.save()
+        return True
+
+    def handle(self, key: str, thread_ref: str | None, message: Inbound, direct: bool = False) -> None:
+        if self._seen(message.ref):
+            return
         raw = message.text
         text = MENTION_RE.sub("", raw).strip()
         if not text:
             return
         key, to, routed = self.route(key, thread_ref, raw)
+        if direct and self.roles:
+            to = ["conductor"]
         for user, role in self._bot_roles().items() if self.roles else ():
             text = re.sub(rf"<@!?{re.escape(user)}(?:\|[^>]*)?>", f"@{role.capitalize()}", text)
         kind, action = self.classify(key, text)
@@ -523,7 +575,8 @@ class Bridge:
             "owner_configured": bool(self.owner_id),
             "token_source": token_source(self.provider, self.config["chat"]),
             "token_warning": getattr(self.connector, "token_warning", "") or None,
-            "transport": {"mode": "poll", "poll_seconds": self.config["chat"]["poll_seconds"]},
+            "transport": self.socket.health() if self.socket is not None
+            else {"mode": "poll", "poll_seconds": self.config["chat"]["poll_seconds"]},
             # One entry per app; never a token.
             "bots": {"conductor": {"ok": not self.last_error, "own_app": True},
                      **{role: {"ok": True, "own_app": True} for role in self.roles},
@@ -843,6 +896,7 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
         return 0, {"started": False, "already_running": True, **exc.owner}
     try:
         stop_path(root).unlink(missing_ok=True)
+        injected = connector is not None  # tests: an in-memory app, never a real socket
         try:
             connector = connector or _connect(root, config, sleep)
         except ConnectorError as exc:
@@ -857,11 +911,25 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
         bridge = Bridge(root, config, connector, roles=roles)
         if role_error:
             bridge.soft_errors.append(role_error)
+        bridge.socket = None if injected else _socket_mode(config, bridge)
         result: dict[str, Any] = {}
         refetched = False
+        last_poll = 0.0
         while True:
             try:
-                result = bridge.tick()
+                if bridge.socket is not None:
+                    # Pushed: the owner's messages arrive within a second. Poll Slack only to catch up
+                    # after a (re)connect, every 10 minutes as a safety net, or while the socket is down.
+                    for event in bridge.socket.poll(SOCKET_TICK_SECONDS):
+                        bridge.on_event(event)
+                    connected = bridge.socket.ws is not None
+                    catch_up = not connected or not bridge.socket.caught_up or time.time() - last_poll > 600
+                    result = bridge.tick(listen=catch_up)
+                    if catch_up:
+                        last_poll = time.time()
+                        bridge.socket.caught_up = connected
+                else:
+                    result = bridge.tick()
                 refetched = False  # the (possibly re-read) token works
             except ConnectorError as exc:
                 provider = config["chat"]["provider"]
@@ -882,14 +950,41 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
             stage = driver.run_status(root)["stage"]
             if stage in FINAL_STAGES and result.get("pending", 0) == 0 and driver.drive_owner(root) is None:
                 break
+            if bridge.socket is not None and bridge.socket.ws is not None:
+                continue  # the socket wait above paced this loop
             for _ in range(max(1, int(config["chat"]["poll_seconds"]))):
                 if stop_path(root).exists():
                     break
                 sleep(1)
+        if bridge.socket is not None:
+            bridge.socket.close()
         stop_path(root).unlink(missing_ok=True)
         return 0, {"ok": True, **result}
     finally:
         lock.release()
+
+
+SOCKET_TICK_SECONDS = 5  # with Socket Mode, the journal is delivered this often
+
+
+def _socket_mode(config: dict[str, Any], bridge: "Bridge") -> Any:
+    """Socket Mode for the Conductor's app, when the transport allows it and an app-level token exists."""
+    chat_cfg = config["chat"]
+    if chat_cfg["provider"] != "slack" or chat_cfg.get("transport", "auto") == "poll":
+        return None
+    from .connector import app_token, urllib_http
+    from .socketmode import SocketMode
+
+    try:
+        token = app_token(chat_cfg)
+    except ConnectorError as exc:
+        bridge.soft_errors.append(f"socket mode: {exc}")
+        return None
+    if not token:
+        if chat_cfg.get("transport") == "socket":
+            bridge.soft_errors.append("socket mode: no app-level token (SLACK_APP_TOKEN or slack-app-token)")
+        return None
+    return SocketMode(token, urllib_http)
 
 
 def _connect(root: Path, config: dict[str, Any], sleep=time.sleep) -> Connector:
@@ -995,6 +1090,19 @@ def check(root: Path, config: dict[str, Any], connector: Connector | None = None
             problems.append(f"role apps: {exc}")
         for role in ("reviewer", "developer"):
             report["roles"].setdefault(role, {"own_app": False, "note": "posts through the Conductor's app"})
+        from .connector import app_token
+
+        transport = config["chat"].get("transport", "auto")
+        try:
+            has_app_token = bool(app_token(config["chat"])) if transport != "poll" else False
+        except ConnectorError as exc:
+            problems.append(f"socket mode: {exc}")
+            has_app_token = False
+        report["transport"] = ("socket mode (app-level token found)" if has_app_token
+                               else f"polling every {config['chat']['poll_seconds']} s")
+        if transport == "socket" and not has_app_token:
+            problems.append("chat.transport is socket but there is no app-level token "
+                            "($SLACK_APP_TOKEN, ~/.config/specify/autopilot/slack-app-token or OpenBao)")
     if getattr(connector, "token_warning", ""):
         report["token_warning"] = connector.token_warning  # type: ignore[attr-defined]
     if hello and not problems:
