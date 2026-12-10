@@ -1069,6 +1069,8 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
 
 def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: dict[str, Any], config: dict[str, Any]) -> None:
     progress.flush(root, epic=epic["id"])  # the developer's last held line goes out before the outcome
+    # Usage-limit waits count in a row: an attempt that ended any other way clears the streak.
+    quota_streak = epic.pop("quota_waits", 0)
     pipe = outcome.get("pipe") or {}
     epic.pop("fresh_build", None)
     epic["run_id"] = outcome.get("run_id") or epic.get("run_id")
@@ -1124,6 +1126,8 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
         error = outcome.get("error") or "pipe exited without a gate decision"
         kind = conductor.classify(error, detail)
         reason = (f"step {outcome['step']} failed: {error}" if outcome.get("step") else error)
+        if kind == "quota" and quota_streak:
+            epic["quota_waits"] = quota_streak
     _open_triage(root, epic, kind, reason, detail, outcome.get("step") or "")
 
 
@@ -1605,7 +1609,12 @@ def verified_land(root: Path, config: dict[str, Any]) -> tuple[int, dict[str, An
     write_json(_approvals_path(root), data)
     log(root, "approved", gate="land", run=run_id(state), via="verified")
     code, out = land(root, config)
-    if code != 0:
+    if code != 0 or not out.get("landed"):
+        # Never leave a standing approval behind: a later plain `land` would merge unverified work.
+        data = read_json_lenient(_approvals_path(root), {}) or {}
+        if isinstance(data, dict) and (data.get("land") or {}).get("via") == "verified":
+            data.pop("land", None)
+            write_json(_approvals_path(root), data)
         log(root, "land-needs-owner", run=run_id(state), reasons=[f"verified, but landing failed: {out.get('reason')}"])
     return code, {**out, "verified": True}
 

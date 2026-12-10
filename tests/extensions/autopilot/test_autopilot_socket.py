@@ -295,3 +295,103 @@ def test_a_bridge_given_an_app_never_opens_a_real_socket(make_project, monkeypat
     bridge_mod.serve(root, _enable_chat(root), FakeApp(), once=True, sleep=lambda s: None)
     assert opened == []
     assert isinstance(ConnectorError("x"), Exception)
+
+
+# ── review findings: regressions ─────────────────────────────────────────────
+
+
+class LiveWS(FakeWS):
+    """A quiet link that still answers: every poll sees a control frame (a pong) but no text."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.frames = 0
+        self.pings = 0
+
+    def recv_text(self, timeout=None):
+        self.frames += 1
+        return None
+
+    def ping(self):
+        self.pings += 1
+
+
+def test_a_quiet_but_answering_link_is_kept_and_pinged_sparingly():
+    http, _ = _open_http()
+    clock = Clock()
+    ws = LiveWS()
+    mode = SocketMode("test-app-token", http, connect=lambda url: ws, clock=clock)
+    for _ in range(400):
+        clock.now += 1
+        mode.poll(0.05)
+    assert mode.ws is ws and mode.reconnects == 0  # pongs count as traffic
+    quiet = LiveWS()
+    quiet.recv_text = lambda timeout=None: None  # truly silent: no frames at all
+    mode2 = SocketMode("test-app-token", http, connect=lambda url: quiet, clock=clock)
+    for _ in range(100):
+        clock.now += 1
+        mode2.poll(0.05)
+    assert quiet.pings == 1  # one ping while it is unanswered, not one per second
+
+
+def test_a_failed_send_reconnects_instead_of_crashing():
+    http, _ = _open_http()
+    ws = FakeWS([envelope("e1", {"type": "message", "user": OWNER})])
+
+    def broken(text):
+        raise BrokenPipeError("pipe")
+
+    ws.send_text = broken
+    mode = SocketMode("test-app-token", http, connect=lambda url: ws, clock=Clock())
+    assert mode.poll(1) == [] and mode.ws is None and "connection error" in mode.last_error
+
+
+def test_a_frame_split_by_a_timeout_is_not_lost():
+    payload = json.dumps({"type": "events_api", "data": "x" * 300}).encode()
+    whole = frame(websocket.OP_TEXT, payload)
+    ws, sock = _handshaken(whole[:50])
+    assert ws.recv_text(timeout=0.1) is None  # the rest has not arrived yet
+    sock.incoming += whole[50:]
+    assert ws.recv_text(timeout=0.1) == payload.decode()
+
+
+def test_a_failed_handshake_closes_the_socket(monkeypatch):
+    closed = []
+
+    class Bad(FakeSock):
+        def close(self):
+            closed.append(True)
+
+    sock = Bad(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+    monkeypatch.setattr(websocket.socket, "create_connection", lambda *a, **k: sock)
+
+    class Ctx:
+        def wrap_socket(self, raw, server_hostname=None):
+            return raw
+
+    with pytest.raises(websocket.WebSocketError):
+        websocket.connect("wss://wss-primary.slack.com/link", context=Ctx())
+    assert closed == [True]
+
+
+def test_a_skipped_catch_up_is_not_marked_done(pushed):
+    _, _, bridge, _ = pushed
+    bridge.backoff_until = bridge.clock() + 60
+    assert bridge.tick(listen=True)["listened"] is False
+
+
+def test_a_failed_identity_lookup_is_asked_again(pushed):
+    _, _, bridge, _ = pushed
+    calls = []
+
+    class Flaky(FakeApp):
+        def whoami(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectorError("slack auth.test: HTTP 503", retryable=True)
+            return "UREV00001"
+
+    bridge.roles = {"reviewer": Flaky()}
+    bridge.bot_roles = None
+    assert "UREV00001" not in bridge._bot_roles()
+    assert bridge._bot_roles().get("UREV00001") == "reviewer"

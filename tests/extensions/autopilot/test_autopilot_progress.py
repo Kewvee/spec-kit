@@ -329,3 +329,17 @@ def test_status_settings_are_validated(tmp_path):
         assert "status_max_chars" in str(exc)
     else:
         raise AssertionError("status_max_chars 500 was accepted")
+
+
+def test_usage_limit_waits_count_only_in_a_row(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    _plan(root)
+    state = driver.load_state(root)
+    epic = state["epics"]["E1"]
+    epic.update(status="running", quota_waits=3)
+    driver._settle(root, state, epic, {"pipe": None, "exit_code": 1, "error": "agent CLI crashed"}, load_config(root))
+    assert "quota_waits" not in epic  # the streak ended: another kind of failure
+    epic.update(status="running", quota_waits=2)
+    driver._settle(root, state, epic, {"pipe": None, "exit_code": 1, "error": "step failed",
+                                       "detail": "Claude AI usage limit reached|1700000600"}, load_config(root))
+    assert epic["quota_waits"] == 2

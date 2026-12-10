@@ -212,7 +212,8 @@ def addressed(message: dict[str, Any], role: str) -> bool:
     (``to`` is empty): then it is for the developers, as it always was."""
     to = [r for r in str(message.get("meta", {}).get("to", "")).split(",") if r]
     if not to:
-        return role != "conductor"
+        # One app for the whole team: the run thread is still the conductor's (its gates, its questions).
+        return role != "conductor" or str(message.get("thread", "")).startswith("run-")
     return role in to or (role.startswith("dev-") and "developer" in to)
 
 

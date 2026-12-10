@@ -54,7 +54,11 @@ def connect(url: str, timeout: float = 15.0, context: ssl.SSLContext | None = No
         raise
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     ws = WebSocket(sock)
-    ws.handshake(parts.hostname, path)
+    try:
+        ws.handshake(parts.hostname, path)
+    except BaseException:
+        sock.close()  # never leak a socket per failed attempt
+        raise
     return ws
 
 
@@ -63,6 +67,8 @@ class WebSocket:
         self.sock = sock
         self.buffer = b""
         self.closed = False
+        self.frames = 0  # every frame received, control frames included: proof the link is alive
+        self.last_pong: bytes = b""
 
     # ── handshake ────────────────────────────────────────────────────────
 
@@ -90,31 +96,37 @@ class WebSocket:
 
     # ── frames ───────────────────────────────────────────────────────────
 
-    def _read(self, size: int) -> bytes:
+    def _fill(self, size: int) -> None:
+        """Buffer at least ``size`` bytes without consuming any: a timeout keeps what arrived."""
         while len(self.buffer) < size:
             chunk = self.sock.recv(max(4096, size - len(self.buffer)))
             if not chunk:
                 self.closed = True
                 raise Closed("connection dropped")
             self.buffer += chunk
-        data, self.buffer = self.buffer[:size], self.buffer[size:]
-        return data
 
     def _frame(self) -> tuple[bool, int, bytes]:
-        first, second = self._read(2)
+        """The next whole frame. Nothing is consumed until all of it has arrived."""
+        self._fill(2)
+        first, second = self.buffer[0], self.buffer[1]
         fin, opcode = bool(first & 0x80), first & 0x0F
         if first & 0x70:
             raise WebSocketError("protocol error: reserved bits set")
         if second & 0x80:
             raise WebSocketError("protocol error: a server frame was masked")
-        length = second & 0x7F
+        length, start = second & 0x7F, 2
         if length == 126:
-            length = struct.unpack(">H", self._read(2))[0]
+            self._fill(4)
+            length, start = struct.unpack(">H", self.buffer[2:4])[0], 4
         elif length == 127:
-            length = struct.unpack(">Q", self._read(8))[0]
+            self._fill(10)
+            length, start = struct.unpack(">Q", self.buffer[2:10])[0], 10
         if length > MAX_FRAME:
             raise WebSocketError(f"frame of {length} bytes is over the {MAX_FRAME} limit")
-        return fin, opcode, self._read(length)
+        self._fill(start + length)
+        payload, self.buffer = self.buffer[start:start + length], self.buffer[start + length:]
+        self.frames += 1
+        return fin, opcode, payload
 
     def send(self, opcode: int, payload: bytes = b"") -> None:
         mask = os.urandom(4)
@@ -150,7 +162,11 @@ class WebSocket:
                 self.closed = True
                 raise Closed(f"connection error: {exc}") from None
             if opcode == OP_PING:
-                self.send(OP_PONG, payload)
+                try:
+                    self.send(OP_PONG, payload)
+                except OSError as exc:
+                    self.closed = True
+                    raise Closed(f"connection error: {exc}") from None
                 continue
             if opcode == OP_PONG:
                 self.last_pong = payload

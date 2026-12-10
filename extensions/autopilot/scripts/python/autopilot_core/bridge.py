@@ -140,10 +140,12 @@ class Bridge:
         mirrored = self.mirror_events()
         handled = 0
         delivered = 0
+        listened = False
         if self.clock() >= self.backoff_until:
             try:
                 self.soft_errors = []
                 handled = self.listen() if listen else 0
+                listened = listen
                 delivered = self.deliver()
                 self.last_error = "; ".join(self.soft_errors)[:1000]
                 self.state["last_ok_at"] = now_iso()
@@ -157,7 +159,8 @@ class Bridge:
                     self.backoff_until = self.clock() + (30.0 if exc.retry_after is None else exc.retry_after)
         self.save()
         self.write_health()
-        return {"mirrored": mirrored, "handled": handled, "delivered": delivered, "pending": self.pending()}
+        return {"mirrored": mirrored, "handled": handled, "delivered": delivered, "pending": self.pending(),
+                "listened": listened}
 
     # ── 1. scheduler events → journal ────────────────────────────────────
 
@@ -236,6 +239,7 @@ class Bridge:
         """Bot user ID -> role, from the config or each app's own identity (asked once)."""
         if self.bot_roles is None:
             found: dict[str, str] = {}
+            complete = True
             roles_cfg = self.config["chat"].get(self.provider, {}).get("roles", {}) or {}
             for role, conn in (("conductor", self.connector), *self.roles.items()):
                 user = str((roles_cfg.get(role) or {}).get("user_id") or "").strip()
@@ -243,9 +247,11 @@ class Bridge:
                     try:
                         user = conn.whoami()
                     except ConnectorError:
-                        user = ""
+                        user, complete = "", False
                 if user:
                     found[user] = role
+            if not complete:
+                return found  # ask the apps that did not answer again next time
             self.bot_roles = found
         return self.bot_roles
 
@@ -966,9 +972,9 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
                     connected = bridge.socket.ws is not None
                     catch_up = not connected or not bridge.socket.caught_up or time.time() - last_poll > 600
                     result = bridge.tick(listen=catch_up)
-                    if catch_up:
+                    if catch_up and result.get("listened"):
                         last_poll = time.time()
-                        bridge.socket.caught_up = connected
+                        bridge.socket.caught_up = connected  # only a poll that really ran catches up
                 else:
                     result = bridge.tick()
                 refetched = False  # the (possibly re-read) token works

@@ -216,3 +216,24 @@ def test_an_agent_can_ask_whether_the_bridge_is_up(team):
     out = tools.ping(root, load_config(root))
     assert out["pong"] is True and "provider" in out
     assert isinstance(FakeApp, type)
+
+
+def test_a_note_written_while_reading_is_not_skipped(team, monkeypatch):
+    root, run = team
+    key = chat.epic_thread(run, "E1")
+    _owner_says(root, key, "first", ref="S1")
+    real = chat.load_thread
+    calls = []
+
+    def racing(r, k):
+        messages = real(r, k)
+        if k == key and not calls:
+            calls.append(1)
+            _owner_says(root, key, "written meanwhile", ref="S2")  # the bridge appends concurrently
+        return messages
+
+    monkeypatch.setattr(chat, "load_thread", racing)
+    first = tools.mark_read(root, "dev-E1", [key])
+    monkeypatch.setattr(chat, "load_thread", real)
+    second = tools.mark_read(root, "dev-E1", [key])
+    assert [m["text"] for m in first] == ["first"] and [m["text"] for m in second] == ["written meanwhile"]

@@ -181,3 +181,33 @@ def test_land_approval_is_validated(tmp_path):
     path.write_text("run:\n  land_approval: sometimes\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="land_approval"):
         config_mod.load_config(tmp_path, path)
+
+
+# ── review findings: regressions ─────────────────────────────────────────────
+
+
+def test_with_one_app_the_conductor_still_reads_run_thread_replies(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    run = _cli(root, "plan-check")[1]["run_id"]
+    bridge, app = _bridge(root)  # one app for the whole team (no role apps)
+    bridge.tick()
+    ref, _ = app.run_thread(run)
+    app.say(ref, "Looks good, go ahead.")
+    bridge.tick()
+    out = driver.watch(root, timeout=0)
+    assert [m["text"] for m in out["owner_messages"]] == ["Looks good, go ahead."]
+
+
+def test_a_verified_merge_that_fails_to_land_leaves_no_approval(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    _verified(root)
+    _plan(root)
+    _cli(root, "drive")
+    _cli(root, "final-review", "--verdict", "pass", "--summary", "checked")
+    git(root, "checkout", "-q", "-b", "elsewhere")
+    code, out, _ = _cli(root, "land", "--verified")
+    assert code == 1 and out["landed"] is False
+    approvals = json.loads((root / ".specify/autopilot/approvals.json").read_text())
+    assert "land" not in approvals  # a later plain `land` cannot merge on it
+    git(root, "checkout", "-q", "main")
+    assert _cli(root, "land")[0] == 1

@@ -289,7 +289,7 @@ def mark_read(root: Path, role: str, keys: list[str]) -> list[dict[str, Any]]:
                 fresh.append({"id": message["id"], "at": message.get("at"), "thread": key, "text": message["text"]})
                 if message.get("origin"):
                     _react(root, key, role, message["id"], "white_check_mark")
-        seen[key] = len(chat.load_thread(root, key))
+        seen[key] = len(messages)  # a message appended meanwhile is read next time, never skipped
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, seen)
     return fresh

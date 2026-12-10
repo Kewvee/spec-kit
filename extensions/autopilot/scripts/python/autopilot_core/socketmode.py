@@ -45,6 +45,8 @@ class SocketMode:
         self.seen: list[str] = []
         self.last_error = ""
         self.caught_up = False  # the bridge polls once after every (re)connect
+        self.frames_seen = 0
+        self.ping_sent_at: float | None = None
 
     # ── connection ───────────────────────────────────────────────────────
 
@@ -94,6 +96,7 @@ class SocketMode:
             self.reconnects += 1
         self.connected_since = self.last_traffic = self.clock()
         self.failures, self.backoff, self.last_error = 0, 1.0, ""
+        self.frames_seen, self.ping_sent_at = 0, None
         self.caught_up = False
         return True
 
@@ -119,27 +122,43 @@ class SocketMode:
                 break
             try:
                 text = self.ws.recv_text(timeout=min(remaining, 1.0))
+                self._saw_traffic()
+                if text is not None:
+                    self.last_traffic = self.clock()
+                if text is None:
+                    self._keepalive()
+                    continue
+                event = self._envelope(text)
             except websocket.Closed as exc:
                 self.drop(str(exc))
                 break
             except websocket.WebSocketError as exc:
                 self.drop(f"protocol error: {exc}")
                 break
-            if text is None:
-                if self.clock() - self.last_traffic > PING_SECONDS:
-                    try:
-                        self.ws.ping()
-                    except OSError as exc:
-                        self.drop(f"ping failed: {exc}")
-                continue
-            self.last_traffic = self.clock()
-            event = self._envelope(text)
+            except OSError as exc:  # a send (ack, pong, ping) on a dead link: reconnect, never crash
+                self.drop(f"connection error: {exc}")
+                break
             if event == "disconnect":
                 self.drop("refresh requested by Slack")
                 break
             if event:
                 events.append(event)
         return events
+
+    def _saw_traffic(self) -> None:
+        """Any frame, pongs and Slack's own pings included, shows the link is alive."""
+        frames = int(getattr(self.ws, "frames", 0) or 0)
+        if frames != self.frames_seen:
+            self.frames_seen = frames
+            self.last_traffic = self.clock()
+
+    def _keepalive(self) -> None:
+        """One ping after a quiet minute; another only once something came back."""
+        quiet = self.clock() - self.last_traffic
+        outstanding = self.ping_sent_at is not None and self.ping_sent_at >= self.last_traffic
+        if quiet > PING_SECONDS and not outstanding:
+            self.ws.ping()
+            self.ping_sent_at = self.clock()
 
     def _envelope(self, text: str) -> dict[str, Any] | str | None:
         try:
