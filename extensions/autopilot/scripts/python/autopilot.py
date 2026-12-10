@@ -41,6 +41,8 @@ Usage (from the project root, or an epic worktree for the pipe commands):
     autopilot.py progress --step NAME      a step starts: post its status line (never fails)
     autopilot.py chat ask "One question?" [--context ...] [--option ...] [--recommend ...]
     autopilot.py chat post --status "One line"   the developer's own status line
+    autopilot.py chat post "text" | reply --to ID "text" | react --to ID ✅ | upload FILE [--title ...]
+    autopilot.py chat inbox | ping          new owner messages for you (marks them read); is the bridge up
     autopilot.py pipe-result
 
   Setup
@@ -64,7 +66,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from autopilot_core import bridge, chat, conductor, driver, gate, progress, team  # noqa: E402
+from autopilot_core import bridge, chat, conductor, driver, gate, progress, team, tools  # noqa: E402
 from autopilot_core.connector import ConnectorError  # noqa: E402
 from autopilot_core.config import ConfigError, load_config  # noqa: E402
 from autopilot_core.spec import FeatureError  # noqa: E402
@@ -106,8 +108,13 @@ def build_parser() -> argparse.ArgumentParser:
         step = sub.add_parser(name)
         step.add_argument("--stage", default="build", choices=["spec", "design", "build"])
     talk = sub.add_parser("chat", help="team chat: check, bridge, stop, replay, status; agents: post, ask")
-    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status", "post", "ask"])
-    talk.add_argument("text", nargs="?", default="", help="post: the line; ask: the one question")
+    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status", "post", "ask", "reply",
+                                         "react", "upload", "inbox", "ping"])
+    talk.add_argument("text", nargs="?", default="",
+                      help="post/reply: the text; ask: the one question; react: the emoji; upload: the file")
+    talk.add_argument("--to", default="", help="reply/react: the journal message ID")
+    talk.add_argument("--epic", default="", help="post/upload (conductor): that epic's thread")
+    talk.add_argument("--title", default="", help="upload: what the file is")
     talk.add_argument("--status", action="store_true", help="post: a one-line status line (also sent to the channel)")
     talk.add_argument("--context", default="", help="ask: the background the conductor reads")
     talk.add_argument("--option", action="append", default=[], help="ask: an option (repeat)")
@@ -143,10 +150,23 @@ def _chat(root: Path, config: dict, args: argparse.Namespace) -> tuple[int, dict
         out = team.ask(root, config, args.text, args.context, args.option, args.recommend,
                        blocking=not args.not_blocking)
         return (0 if out["ok"] else 1), out
-    if args.action == "post":
-        if not args.status:
-            return 1, {"ok": False, "error": "chat post needs --status (one line); replies and files come later"}
-        return 0, progress.post_from_pipe(root, config, args.text)
+    if args.action in ("post", "reply", "react", "upload", "inbox", "ping"):
+        try:
+            if args.action == "post":
+                if args.status:
+                    return 0, progress.post_from_pipe(root, config, args.text)
+                return 0, tools.post(root, config, args.text, epic=args.epic)
+            if args.action == "reply":
+                return 0, tools.reply(root, config, args.to, args.text)
+            if args.action == "react":
+                return 0, tools.react(root, config, args.to, args.text)
+            if args.action == "upload":
+                return 0, tools.upload(root, config, args.text, epic=args.epic, title=args.title)
+            if args.action == "inbox":
+                return 0, tools.inbox(root, config)
+            return 0, tools.ping(root, config)
+        except tools.ToolError as exc:
+            return 1, {"ok": False, "error": str(exc)}
     if args.action == "check":
         return bridge.check(root, config, hello=args.hello)
     if args.action == "bridge":

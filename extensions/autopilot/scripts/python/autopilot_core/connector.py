@@ -52,6 +52,7 @@ class Caps:
     custom_names: bool = True
     top_level: bool = False
     max_text: int = 2000
+    files: bool = False  # can upload a file into a thread
 
 
 @dataclass
@@ -103,6 +104,8 @@ class Connector(Protocol):
     def fetch(self, thread: str, cursor: str | None) -> tuple[list[Inbound], str]: ...
     def fetch_top_level(self, cursor: str | None) -> tuple[list[Inbound], str]: ...
     def acknowledge(self, thread: str, ref: str, ok: bool) -> None: ...
+    def react(self, thread: str, ref: str, name: str) -> None: ...
+        # name: white_check_mark, eyes, warning, octagonal_sign, +1 or question
 
 
 def split_text(text: str, limit: int) -> list[str]:

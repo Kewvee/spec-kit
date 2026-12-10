@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .util import STATE_DIR, ProcessLock, append_jsonl, ensure_state_dir, read_json_lenient
+from .util import STATE_DIR, ProcessLock, append_jsonl, ensure_state_dir, now_iso, read_json_lenient
 
 THREADS_DIR = "threads"
 CHAT_DIR = "chat"
@@ -116,6 +116,7 @@ def post(
     ``status`` marks a one-line status line, which the bridge also sends to the channel.
     """
     record: dict[str, Any] = {
+        "at": now_iso(),
         "id": _message_id(),
         "thread": thread,
         "author": author,
@@ -191,7 +192,7 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
         lines.append("")
     lines += ["## This epic, oldest first", ""]
     # Status lines are for the people following along; the developer has the real thing.
-    messages = [m for m in messages if m.get("kind") != "status"]
+    messages = [m for m in messages if m.get("kind") not in ("status", "react")]
     if not messages:
         lines.append("_Nothing yet: you are the first to work on this epic._")
     shown = messages[-CONTEXT_LIMIT:]

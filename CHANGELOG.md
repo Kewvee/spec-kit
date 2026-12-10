@@ -2,6 +2,22 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.9] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 2 of 5: channel tools for agents, and receipts.
+
+### Added
+
+- **Chat tools for agents.** `autopilot.py chat post`, `reply --to <id>`, `react --to <id> <emoji>`, `upload <file>`, `inbox` and `ping`. They only write to the journal; the bridge posts. Who speaks comes from the drive's environment, so a developer speaks only as itself and only in its epic's thread and the run thread.
+- **The upload guard.** A file must be inside the checkout, not git-ignored (the autopilot's reports excepted), not secret-looking, at most 1 MiB, and text or a png/jpg/gif. Text goes out as a masked copy. Slack uploads use `files.getUploadURLExternal` and refuse any upload URL outside `files.slack.com`; without the `files:write` scope (now in the manifest), the file is named in a text line.
+- **Receipts.** An owner note gets 👀 when it is journaled and ✅ when the developer has read it, at its next step or through `chat inbox`. After 30 minutes unread, the conductor says when it will be read.
+- **ping / pong.** `ping` in the chat is answered by the bridge itself, with its last contact and what is pending. Agents use `chat ping`.
+- A merged epic's report is attached to its thread as a file.
+
+### Security
+
+- Agents still never hold a chat token or a chat ID. At most 30 tool posts per agent per hour.
+
 ## [1.4.5-autopilot.8] - 2026-12-10
 
 > **Experimental.** Personal fork release. Team chat v2, step 1 of 5 (`extensions/autopilot/design/team-chat-v2.md`): follow a running epic at a glance.

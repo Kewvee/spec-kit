@@ -227,6 +227,7 @@ def watch(root: Path, state: dict[str, Any], config: dict[str, Any], now: float 
         if data.get("fp") != digest or float(data.get("fp_at", 0)) < launched:
             data.update(fp=digest, fp_at=now, stuck_reported=False)
             _save(root, epic_id, data)
+        _nudge_unread(root, thread, epic_id, data, now)
         step = str(data.get("step") or "work")
         loop = f" (loop {data['loop']})" if data.get("loop") else ""
         quiet_since = max(float(data.get("last_at", 0)), launched)
@@ -267,6 +268,25 @@ def loop_label(pipe_state: dict[str, Any], next_loop: bool = False) -> str:
     iteration = int(pipe_state.get("iteration", 0) or 0) + (1 if next_loop else 0)
     ceiling = pipe_state.get("max_iterations")
     return f"{max(iteration, 1)}/{ceiling}" if ceiling else str(max(iteration, 1))
+
+
+UNREAD_NUDGE_SECONDS = 30 * 60
+
+
+def _nudge_unread(root: Path, thread: str, epic_id: str, data: dict[str, Any], now: float) -> None:
+    """An owner note the developer has not read in 30 minutes: the conductor says when it will."""
+    from .tools import unread_owner_notes
+
+    late = unread_owner_notes(root, f"dev-{epic_id}", thread, UNREAD_NUDGE_SECONDS, now)
+    nudged = set(data.get("nudged", []))
+    fresh = [m for m in late if m["id"] not in nudged]
+    if not fresh:
+        return
+    step = data.get("step") or "its current step"
+    chat.post(root, thread, "conductor", f"Developer {epic_id} is mid-task in {step}; it reads your note at its "
+              "next step.", kind="reply", meta={"epic": epic_id})
+    data["nudged"] = sorted(nudged | {m["id"] for m in fresh})
+    _save(root, epic_id, data)
 
 
 def step_line(step: str, epic: str, loop: str, tasks_md: Path) -> str:

@@ -22,6 +22,9 @@ oauth_config:
       - chat:write.customize
       - groups:history
       - reactions:write
+      # Agents attach reports and screenshots to their thread (masked, at most 1 MiB).
+      # Without it, an attachment is posted as a text line naming the file instead.
+      - files:write
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false

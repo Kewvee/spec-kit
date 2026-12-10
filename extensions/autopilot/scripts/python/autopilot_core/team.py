@@ -89,6 +89,11 @@ python3 .specify/extensions/autopilot/scripts/python/autopilot.py chat post --st
 ```
 
 One line, plain facts, no reports: the detail is in your files and the gate report.
+
+Between tasks, check for new notes from the product owner, which bind like team
+decisions: `python3 .specify/extensions/autopilot/scripts/python/autopilot.py chat inbox`.
+To answer the owner's note, `chat reply --to <its id> "<text>"`. To attach a file
+(a report or a screenshot, at most 1 MiB, never secrets), `chat upload <path> --title "<what it is>"`.
 """
 
 
@@ -203,6 +208,14 @@ def refresh_context(project_root: Path, epic_id: str | None = None, thread: str 
     if thread:
         run = os.environ.get("AUTOPILOT_RUN", "").strip()
         chat.write_thread_context(root, target, thread, thread, chat.run_thread(run) if run else None)
+        if epic_id:
+            # The developer reads thread.md before its next step: the owner's notes count as read (a ✅).
+            from .tools import mark_read
+
+            try:
+                mark_read(root, f"dev-{epic_id}", [thread] + ([chat.run_thread(run)] if run else []))
+            except OSError:
+                pass
     return target
 
 

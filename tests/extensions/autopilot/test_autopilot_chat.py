@@ -27,6 +27,8 @@ class FakeApp:
         self.threads: dict[str, dict] = {}
         self.typed: dict[str, list[Inbound]] = {}
         self.reactions: list[tuple[str, bool]] = []
+        self.emoji: list[tuple[str, str]] = []  # (message ref, reaction name)
+        self.files: list[tuple[str, str, bytes]] = []
         self.fail_next: ConnectorError | None = None
         self.broken: set[str] = set()  # threads someone deleted in the app
         self.counter = 0
@@ -72,6 +74,12 @@ class FakeApp:
 
     def acknowledge(self, thread, ref, ok):
         self.reactions.append((ref, ok))
+
+    def react(self, thread, ref, name):
+        self.emoji.append((ref, name))
+
+    def upload(self, thread, data, filename, title, message: Out):
+        self.files.append((thread, filename, data))
 
     def thread_by_title(self, prefix: str) -> tuple[str, dict]:
         return next((ref, t) for ref, t in self.threads.items() if t["title"].startswith(prefix))
@@ -197,12 +205,15 @@ def test_owner_notes_reach_the_developers(make_project):
     bridge.tick()
     ref, _ = app.run_thread(run)
     app.say(ref, "Keep the CSV columns in the same order as the screen.")
+    note_ref = app.typed[ref][-1].ref
     bridge.tick()
-    assert app.reactions[-1][1] is True
+    assert app.emoji == [(note_ref, "eyes")]  # seen by the team, not yet read by a developer
     assert _cli(root, "drive")[0] == 0
     state = driver.load_state(root)
     thread_md = Path(state["epics"]["E1"]["worktree"]) / ".specify/autopilot/context/thread.md"
     assert "Keep the CSV columns in the same order" in thread_md.read_text()
+    bridge.tick()
+    assert (note_ref, "white_check_mark") in app.emoji  # the developer read it before its next step
 
 
 def test_commands_stop_resume_status(make_project):

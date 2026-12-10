@@ -288,9 +288,11 @@ def test_a_merged_epic_ends_with_five_short_lines_and_a_report(make_project):
     assert 1 <= len(summary) <= 5 and len("\n".join(summary)) <= 700
     assert summary[0] == "🎉 E1 merged: Epic alpha" and summary[-1].startswith("Detail: `.specify/autopilot/reports/")
     assert (root / f".specify/autopilot/reports/{run}/E1.md").is_file()
-    [done] = [m for m in bridge_mod.render_event(root, load_config(root), driver.load_state(root), merged)
-              if m["thread"] == chat.epic_thread(run, "E1")]
+    done, report = [m for m in bridge_mod.render_event(root, load_config(root), driver.load_state(root), merged)
+                    if m["thread"] == chat.epic_thread(run, "E1")]
     assert done["status"] and done["author"] == "dev-E1" and len(done["text"].splitlines()) <= 5
+    # The full report goes along as a file (a masked copy staged in the chat outbox).
+    assert report["kind"] == "file" and report["meta"]["file"].startswith(".specify/autopilot/chat/outbox/")
 
 
 # ── the channel: broadcast, and what agents read ─────────────────────────────

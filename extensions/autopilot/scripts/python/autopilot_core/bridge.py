@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import chat, driver, progress
+from . import chat, driver, progress, tools
 from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name,  # noqa: F401
                         make_connector, token_source, uses_openbao)
 from .util import SECRET_PATTERNS, LockHeld, ensure_state_dir, mask_secrets, now_iso, read_json_lenient, write_json  # noqa: F401
@@ -239,7 +239,11 @@ class Bridge:
         if reply:
             chat.post(self.root, key, "autopilot", reply, kind="reply")
         try:
-            self.connector.acknowledge(thread_ref or "", message.ref, ok)
+            if action is None:
+                # A note: 👀 now, ✅ once the developer (or the conductor) has read it.
+                self.connector.react(thread_ref or "", message.ref, "eyes")
+            else:
+                self.connector.acknowledge(thread_ref or "", message.ref, ok)
         except ConnectorError:
             pass  # a missing reaction is cosmetic
 
@@ -262,6 +266,8 @@ class Bridge:
         answer = ANSWER_RE.match(text)
         if answer:
             return "answer", lambda: self.answer(answer.group(1), answer.group(2))
+        if lowered == "ping":
+            return "command", lambda: (self.pong(), True)
         if lowered == "stop":
             def stop_run() -> tuple[str, bool]:
                 path = driver.stop_file(self.root)
@@ -284,6 +290,14 @@ class Bridge:
             if len(waiting) == 1:
                 return "answer", lambda: self.answer(waiting[0]["id"], text)
         return "note", None
+
+    def pong(self) -> str:
+        """Answered by the bridge itself, no agent: proves the whole path works."""
+        last = self.state.get("last_ok_at")
+        ago = f"{int(self.clock() - _ts(last))} s ago" if last else "not yet"
+        stage = driver.run_status(self.root).get("stage", "?")
+        return (f"pong · {self.provider}, polling every {self.config['chat']['poll_seconds']} s · "
+                f"last contact {ago} · {self.pending()} pending · run: {stage}")
 
     def answer(self, question_id: str, text: str) -> tuple[str, bool]:
         code, out = driver.answer(self.root, question_id, text.strip())
@@ -331,16 +345,18 @@ class Bridge:
             if budget == 0:
                 continue
             title, status, tags = self.thread_header(key)
-            if len(outgoing) > budget:
+            targets = {m["id"]: m["origin"].get("ref", "") for m in messages if m.get("origin")}
+            spoken = [m for m in outgoing if m.get("kind") != "react"]
+            if len(spoken) > budget:
                 # A backlog bigger than this minute's allowance: fold it into one digest.
-                self._send(info, title, status, tags, _digest(outgoing))
+                self._send(info, title, status, tags, _digest(spoken))
                 info["delivered"] = len(messages)
                 delivered += 1
                 self.save()
             else:
                 for index in range(start, len(messages)):
                     if not messages[index].get("origin"):
-                        self._send(info, title, status, tags, messages[index])
+                        self._send(info, title, status, tags, messages[index], targets)
                         delivered += 1
                     info["delivered"] = index + 1  # saved per message: a crash never re-posts
                     self.save()
@@ -360,14 +376,44 @@ class Bridge:
                     self.save()
         return delivered
 
-    def _send(self, info: dict[str, Any], title: str, status: str, tags: list[str], message: dict[str, Any]) -> None:
+    def _send(self, info: dict[str, Any], title: str, status: str, tags: list[str], message: dict[str, Any],
+              targets: dict[str, str] | None = None) -> None:
+        kind = message.get("kind")
+        if kind == "react":
+            target = (targets or {}).get(message.get("meta", {}).get("target", ""))
+            if info.get("ref") and target:
+                try:
+                    self.connector.react(info["ref"], target, message["meta"].get("emoji", "white_check_mark"))
+                except ConnectorError as exc:
+                    if exc.fatal or exc.retryable:
+                        raise
+            return  # a reaction is not a post
         out = self._out(message)
         if not info.get("ref"):
             info["ref"] = self.connector.open_thread(title, status, tags, out)
             info["status"] = status
+        elif kind == "file" and self._upload(info["ref"], message, out):
+            pass
         else:
             self.connector.post(info["ref"], out)
         self.recent_posts.append(self.clock())
+
+    def _upload(self, thread: str, message: dict[str, Any], out: Out) -> bool:
+        """Upload a staged file; False (post the text instead) when the app cannot take files."""
+        staged = str(message.get("meta", {}).get("file", ""))
+        outbox = (chat.chat_dir(self.root) / "outbox").resolve()
+        path = (self.root / staged).resolve()
+        if not staged or outbox not in path.parents or not path.is_file() or not self.connector.caps.files:
+            return False
+        try:
+            self.connector.upload(thread, path.read_bytes(), str(message["meta"].get("name") or path.name),
+                                  message["text"].lstrip("📎 ").strip(), out)
+        except ConnectorError as exc:
+            if exc.retryable:
+                raise
+            self.soft_errors.append(f"upload: {exc}")  # e.g. no files:write scope: say it in text instead
+            return False
+        return True
 
     def _run_stage(self) -> str:
         if getattr(self, "_stage", None) is None:
@@ -566,7 +612,16 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
             done = {**_message(epic_key, dev, text, "report", **meta), "status": True}
         else:
             done = _status(epic_key, dev, f"🎉 {epic_id} merged: {epic['title']}", limit, **meta)
-        return [done, _message(run_key, CONDUCTOR, f"🟢 {label} merged.", **meta)]
+        out = [done]
+        report = ensure_state_dir(root) / "reports" / run / f"{epic_id}.md"
+        if report.is_file():
+            try:
+                staged = tools.stage_file(root, root, report.relative_to(root).as_posix())
+                out.append(_message(epic_key, dev, f"📎 {epic_id} report", "file", **meta, file=staged,
+                                    name=f"{epic_id}-report.md"))
+            except tools.ToolError:
+                pass  # the summary already names the report's path
+        return [*out, _message(run_key, CONDUCTOR, f"🟢 {label} merged.", **meta)]
     if name == "attempt-failed":
         if event.get("kind") == "quota":
             return []  # the quota-wait line follows: nothing failed that a person must look at
