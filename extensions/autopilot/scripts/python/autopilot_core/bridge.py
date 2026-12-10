@@ -33,7 +33,7 @@ from typing import Any
 
 from . import chat, driver, progress, tools
 from .connector import (TAG_NAMES, Connector, ConnectorError, Inbound, Out, display_name,  # noqa: F401
-                        make_connector, token_source, uses_openbao)
+                        make_connector, make_role_connectors, role_token_source, token_source, uses_openbao)
 from .util import SECRET_PATTERNS, LockHeld, ensure_state_dir, mask_secrets, now_iso, read_json_lenient, write_json  # noqa: F401
 
 CLI = Path(__file__).resolve().parents[1] / "autopilot.py"
@@ -59,7 +59,8 @@ RUN_LINES = {
     "landed": ("landed", "🟢 landed"),
 }
 FINAL_STAGES = ("landed", "plan-rejected", "land-rejected", "finished-nothing-merged", "no-plan")
-MENTION_RE = re.compile(r"^(?:\s*<@!?[A-Za-z0-9]+>\s*)+")
+MENTION_RE = re.compile(r"^(?:\s*<@!?[A-Za-z0-9]+(?:\|[^>]*)?>\s*)+")
+MENTION_ID_RE = re.compile(r"<@!?([A-Za-z0-9]+)(?:\|[^>]*)?>")
 GATE_RE = re.compile(r"^(approve|reject)\s+(plan|land)\s+(\S+)\s*(.*)$", re.IGNORECASE | re.DOTALL)
 ANSWER_RE = re.compile(r"^answer\s+(\S+?)[\s:]+(.+)$", re.IGNORECASE | re.DOTALL)
 ACTIVE_SECONDS = 24 * 3600
@@ -85,10 +86,14 @@ def _ts(iso: str) -> float:
 
 
 class Bridge:
-    def __init__(self, root: Path, config: dict[str, Any], connector: Connector, clock=time.time) -> None:
+    def __init__(self, root: Path, config: dict[str, Any], connector: Connector, clock=time.time,
+                 roles: dict[str, Connector] | None = None) -> None:
         self.root = root
         self.config = config
-        self.connector = connector
+        self.connector = connector  # the Conductor's app: listens, opens threads, edits their status
+        # The Reviewer's and the Developer's own apps (Slack), so each can be @mentioned.
+        self.roles: dict[str, Connector] = dict(roles or {})
+        self.bot_roles: dict[str, str] | None = None  # bot user ID -> role, learned once
         self.provider = connector.name
         self.owner_id = str(config["chat"][self.provider].get("owner_id", "")).strip()
         self.clock = clock
@@ -225,19 +230,75 @@ class Bridge:
                     handled += 1
         return handled
 
+    def _bot_roles(self) -> dict[str, str]:
+        """Bot user ID -> role, from the config or each app's own identity (asked once)."""
+        if self.bot_roles is None:
+            found: dict[str, str] = {}
+            roles_cfg = self.config["chat"].get(self.provider, {}).get("roles", {}) or {}
+            for role, conn in (("conductor", self.connector), *self.roles.items()):
+                user = str((roles_cfg.get(role) or {}).get("user_id") or "").strip()
+                if not user and hasattr(conn, "whoami"):
+                    try:
+                        user = conn.whoami()
+                    except ConnectorError:
+                        user = ""
+                if user:
+                    found[user] = role
+            self.bot_roles = found
+        return self.bot_roles
+
+    def route(self, key: str, thread_ref: str | None, raw: str) -> tuple[str, list[str], str]:
+        """Who an owner message is for: (thread, roles, a reply from the conductor or "").
+
+        With one app for the whole team, nobody can be @mentioned: return no roles
+        (everyone in the thread reads it, as before). With role apps, only a real
+        mention, the role's own thread, or a DM counts; a name typed as text does not.
+        """
+        if not self.roles:
+            return key, [], ""
+        bots = self._bot_roles()
+        mentioned = [bots[m] for m in MENTION_ID_RE.findall(raw) if m in bots]
+        epic = _epic_of(self.root, key)
+        if thread_ref is None and "developer" in mentioned:
+            # A top-level @Developer: the epic that is running now.
+            state = read_json_lenient(ensure_state_dir(self.root) / "state.json") or {}
+            running = [e["id"] for e in state.get("epics", {}).values() if e.get("status") == "running"]
+            if len(running) == 1:
+                epic, key = running[0], chat.epic_thread(driver.run_id(state), running[0])
+            else:
+                note = ("No epic is running right now; I'll keep this for the next one." if not running else
+                        f"Which epic: {' or '.join(running)}? Reply in its thread.")
+                return key, ["conductor"], note
+        roles: list[str] = []
+        for role in mentioned or (["developer"] if epic else ["conductor"]):
+            name = f"dev-{epic}" if role == "developer" and epic else role
+            if name not in roles:
+                roles.append(name)
+        note = ""
+        if roles == ["reviewer"]:
+            note = (f"The reviewer reads this at {epic}'s next review." if epic
+                    else "The reviewer reads this at the next review.")
+        return key, roles, note
+
     def handle(self, key: str, thread_ref: str | None, message: Inbound) -> None:
-        text = MENTION_RE.sub("", message.text).strip()
+        raw = message.text
+        text = MENTION_RE.sub("", raw).strip()
         if not text:
             return
+        key, to, routed = self.route(key, thread_ref, raw)
+        for user, role in self._bot_roles().items() if self.roles else ():
+            text = re.sub(rf"<@!?{re.escape(user)}(?:\|[^>]*)?>", f"@{role.capitalize()}", text)
         kind, action = self.classify(key, text)
         # The owner's words go into the journal first, so the thread reads in order.
-        chat.post(self.root, key, "owner", text, kind=kind, origin={"provider": self.provider, "ref": message.ref})
+        chat.post(self.root, key, "owner", text, kind=kind, origin={"provider": self.provider, "ref": message.ref},
+                  meta={"to": ",".join(to)} if to else None)
         try:
             reply, ok = action() if action else ("", True)
         except Exception as exc:  # noqa: BLE001 - a failed command must not take the bridge down
             reply, ok = f"That command failed: {public_text(self.root, exc, 300)}", False
+        reply = reply or (routed if action is None else "")
         if reply:
-            chat.post(self.root, key, "autopilot", reply, kind="reply")
+            chat.post(self.root, key, CONDUCTOR if self.roles else "autopilot", reply, kind="reply")
         try:
             if action is None:
                 # A note: 👀 now, ✅ once the developer (or the conductor) has read it.
@@ -284,7 +345,7 @@ class Bridge:
             return "command", resume_run
         if lowered == "status":
             return "command", lambda: (status_text(self.root), True)
-        epic = _epic_of(key)
+        epic = _epic_of(self.root, key)
         if epic:
             waiting = [q for q in driver.human_questions(self.root) if q.get("epic") == epic]
             if len(waiting) == 1:
@@ -376,37 +437,49 @@ class Bridge:
                     self.save()
         return delivered
 
+    def _conn(self, author: str) -> Connector:
+        """The app a role speaks through: its own, or the Conductor's under the role's name."""
+        role = "developer" if author.startswith("dev-") else author
+        return self.roles.get(role, self.connector)
+
     def _send(self, info: dict[str, Any], title: str, status: str, tags: list[str], message: dict[str, Any],
               targets: dict[str, str] | None = None) -> None:
         kind = message.get("kind")
+        conn = self._conn(message["author"])
         if kind == "react":
             target = (targets or {}).get(message.get("meta", {}).get("target", ""))
             if info.get("ref") and target:
                 try:
-                    self.connector.react(info["ref"], target, message["meta"].get("emoji", "white_check_mark"))
+                    conn.react(info["ref"], target, message["meta"].get("emoji", "white_check_mark"))
                 except ConnectorError as exc:
                     if exc.fatal or exc.retryable:
                         raise
             return  # a reaction is not a post
         out = self._out(message)
         if not info.get("ref"):
-            info["ref"] = self.connector.open_thread(title, status, tags, out)
+            if conn is not self.connector and hasattr(self.connector, "open_header"):
+                # The Conductor's app owns the header (only it may edit the status line later);
+                # the first message itself comes from the speaker's own app.
+                info["ref"] = self.connector.open_header(title, status, tags, out)
+                conn.post(info["ref"], out)
+            else:
+                info["ref"] = self.connector.open_thread(title, status, tags, out)
             info["status"] = status
-        elif kind == "file" and self._upload(info["ref"], message, out):
+        elif kind == "file" and self._upload(info["ref"], message, out, conn):
             pass
         else:
-            self.connector.post(info["ref"], out)
+            conn.post(info["ref"], out)
         self.recent_posts.append(self.clock())
 
-    def _upload(self, thread: str, message: dict[str, Any], out: Out) -> bool:
+    def _upload(self, thread: str, message: dict[str, Any], out: Out, conn: Connector) -> bool:
         """Upload a staged file; False (post the text instead) when the app cannot take files."""
         staged = str(message.get("meta", {}).get("file", ""))
         outbox = (chat.chat_dir(self.root) / "outbox").resolve()
         path = (self.root / staged).resolve()
-        if not staged or outbox not in path.parents or not path.is_file() or not self.connector.caps.files:
+        if not staged or outbox not in path.parents or not path.is_file() or not conn.caps.files:
             return False
         try:
-            self.connector.upload(thread, path.read_bytes(), str(message["meta"].get("name") or path.name),
+            conn.upload(thread, path.read_bytes(), str(message["meta"].get("name") or path.name),
                                   message["text"].lstrip("📎 ").strip(), out)
         except ConnectorError as exc:
             if exc.retryable:
@@ -450,6 +523,13 @@ class Bridge:
             "owner_configured": bool(self.owner_id),
             "token_source": token_source(self.provider, self.config["chat"]),
             "token_warning": getattr(self.connector, "token_warning", "") or None,
+            "transport": {"mode": "poll", "poll_seconds": self.config["chat"]["poll_seconds"]},
+            # One entry per app; never a token.
+            "bots": {"conductor": {"ok": not self.last_error, "own_app": True},
+                     **{role: {"ok": True, "own_app": True} for role in self.roles},
+                     **{role: {"own_app": False, "posts_as": "conductor's app"}
+                        for role in ("reviewer", "developer") if role not in self.roles
+                        and self.provider == "slack"}},
             "checked_at": now_iso(),
         })
 
@@ -489,9 +569,14 @@ def public_text(root: Path, text: Any, limit: int = 200) -> str:
     return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
-def _epic_of(key: str) -> str | None:
-    match = re.fullmatch(r"r\d{4}-[0-9a-f]+-(.+)", key)
-    return match.group(1) if match else None
+def _epic_of(root: Path, key: str) -> str | None:
+    """The epic whose thread ``key`` is, in the current run (run IDs may contain hyphens)."""
+    state = read_json_lenient(ensure_state_dir(root) / "state.json")
+    if not isinstance(state, dict):
+        return None
+    prefix = driver.run_id(state) + "-"
+    epic = key[len(prefix):] if key.startswith(prefix) else ""
+    return epic if epic in state.get("epics", {}) else None
 
 
 def _digest(messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -763,7 +848,15 @@ def serve(root: Path, config: dict[str, Any], connector: Connector | None = None
         except ConnectorError as exc:
             _write_start_health(root, config, exc)
             return 1, {"ok": False, "error": str(exc)}
-        bridge = Bridge(root, config, connector)
+        roles: dict[str, Connector] = {}
+        role_error = ""
+        try:
+            roles = make_role_connectors(config)
+        except ConnectorError as exc:
+            role_error = f"role apps: {exc}"  # the Conductor's app carries on alone, under the roles' names
+        bridge = Bridge(root, config, connector, roles=roles)
+        if role_error:
+            bridge.soft_errors.append(role_error)
         result: dict[str, Any] = {}
         refetched = False
         while True:
@@ -890,6 +983,18 @@ def check(root: Path, config: dict[str, Any], connector: Connector | None = None
                    "token_source": token_source(provider, config["chat"])}
     problems += report.pop("problems", [])
     report["token_source"] = token_source(provider, config["chat"])
+    if provider == "slack":
+        report["roles"] = {}
+        try:
+            for role, app in make_role_connectors(config).items():
+                identity = app.check()
+                problems += [f"{role} app: {p}" for p in identity.get("problems", [])]
+                report["roles"][role] = {"bot_user": identity.get("bot_user"),
+                                         "token_source": role_token_source(role, config["chat"])}
+        except ConnectorError as exc:
+            problems.append(f"role apps: {exc}")
+        for role in ("reviewer", "developer"):
+            report["roles"].setdefault(role, {"own_app": False, "note": "posts through the Conductor's app"})
     if getattr(connector, "token_warning", ""):
         report["token_warning"] = connector.token_warning  # type: ignore[attr-defined]
     if hello and not problems:

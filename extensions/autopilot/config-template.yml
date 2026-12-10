@@ -128,6 +128,23 @@ chat:
     # (e.g. spec-kit/autopilot/slack). When set, OpenBao is the only source.
     openbao_path: ""
     openbao_field: token
+    # Optional: one Slack app per role, so you can @mention the Reviewer or the
+    # Developer (manifests in chat/). The token above is the Conductor's app. A
+    # role without a token of its own posts through it under its name. Only IDs
+    # and references here: never a token.
+    roles:
+      conductor:
+        user_id: ""            # filled by `chat check`, or the bot's member ID
+      reviewer:
+        user_id: ""
+        token_env: SLACK_REVIEWER_BOT_TOKEN   # or ~/.config/specify/autopilot/slack-reviewer-token
+        openbao_path: ""                      # e.g. spec-kit/autopilot/slack/reviewer
+        openbao_field: token
+      developer:
+        user_id: ""
+        token_env: SLACK_DEVELOPER_BOT_TOKEN  # or ~/.config/specify/autopilot/slack-developer-token
+        openbao_path: ""                      # e.g. spec-kit/autopilot/slack/developer
+        openbao_field: token
   discord:
     # The project's forum channel ID.
     forum_channel_id: ""

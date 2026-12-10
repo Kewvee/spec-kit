@@ -207,8 +207,19 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
     return "\n".join(lines).rstrip() + "\n"
 
 
+def addressed(message: dict[str, Any], role: str) -> bool:
+    """Whether an owner message is for ``role``. Without role apps nobody is named
+    (``to`` is empty): then it is for the developers, as it always was."""
+    to = [r for r in str(message.get("meta", {}).get("to", "")).split(",") if r]
+    if not to:
+        return role != "conductor"
+    return role in to or (role.startswith("dev-") and "developer" in to)
+
+
 def owner_notes(root: Path, key: str) -> list[dict[str, Any]]:
-    return [m for m in load_thread(root, key) if m["author"] == "owner" and m.get("kind") == "note"]
+    """The owner's notes in the run thread that the developers must follow (all, or those @Developer)."""
+    return [m for m in load_thread(root, key) if m["author"] == "owner" and m.get("kind") == "note"
+            and (addressed(m, "developer") or "developer" in str(m.get("meta", {}).get("to", "")))]
 
 
 def write_thread_context(root: Path, target_dir: Path, key: str, title: str, run_key: str | None = None) -> Path:

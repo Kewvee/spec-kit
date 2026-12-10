@@ -118,6 +118,19 @@ class SlackConnector:
                 payload["reply_broadcast"] = True
         return payload
 
+    def whoami(self) -> str:
+        """This app's bot user ID (what an @mention of it carries)."""
+        return str(self._call("auth.test", {}).get("user_id", ""))
+
+    def open_header(self, title: str, status: str, tags: list[str], first: Out) -> str:
+        """Only the thread's header message, posted by this (the Conductor's) app so it can edit it later."""
+        header = self._call("chat.postMessage", {
+            "channel": self.channel, "text": self._header(title, status), "username": first.author,
+            "icon_emoji": ICONS.get(first.author, ":hammer_and_wrench:"), "unfurl_links": False,
+            "metadata": {"event_type": "speckit_autopilot", "event_payload": {**first.meta, "kind": "thread"}},
+        })
+        return str(header["ts"])
+
     def open_thread(self, title: str, status: str, tags: list[str], first: Out) -> str:
         header = self._call("chat.postMessage", {
             # The thread is started by whoever speaks first in it: the conductor for a run,

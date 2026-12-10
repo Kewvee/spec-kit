@@ -1290,7 +1290,11 @@ def watch(root: Path, timeout: float = 540, poll: float = 15) -> dict[str, Any]:
         undecided = [t for t in status.get("triage", []) if not t.get("decided")]
         owner_ids = {q["id"] for q in status.get("questions_for_human", [])}
         new_owner = owner_ids - conductor.seen_owner_questions(root)
-        needs = bool(undecided or status.get("questions_for_conductor") or new_owner)
+        # The product owner's messages for the conductor (a mention of it, or its run thread).
+        from .tools import mark_read
+
+        said = mark_read(root, "conductor", chat.thread_keys(root))
+        needs = bool(undecided or status.get("questions_for_conductor") or new_owner or said)
         if needs or status["stage"] != "driving" or time.time() >= deadline:
             conductor.mark_owner_questions_seen(root, owner_ids)
             events = conductor.new_events(root)
@@ -1302,9 +1306,12 @@ def watch(root: Path, timeout: float = 540, poll: float = 15) -> dict[str, Any]:
                 "triage": conductor.triage_items(root, state if isinstance(state, dict) else None),
                 "questions_for_conductor": status.get("questions_for_conductor", []),
                 "questions_for_human": status.get("questions_for_human", []),
+                # Answer each in its thread: `chat reply --to <id> "<text>"` (short), and act on it.
+                "owner_messages": said,
                 "counts": status.get("counts", {}),
                 "events": events,  # at most 40; the rest come with the next call
-                "next": "decide each triage item, answer each question, then run `conductor watch` again"
+                "next": "decide each triage item, answer each question, reply to each owner message, "
+                        "then run `conductor watch` again"
                         if needs else ("run `conductor watch` again" if status["stage"] == "driving"
                                        else "the drive is not running: act on the stage (run Step 1)"),
             }

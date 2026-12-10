@@ -1,0 +1,28 @@
+# Slack app manifest for the autopilot's Reviewer (optional: one app per role).
+# https://api.slack.com/apps -> Create New App -> From an app manifest -> paste this.
+# Then: Install to Workspace and store its Bot User OAuth Token (xoxb-...) in
+# OpenBao (chat.slack.roles.reviewer.openbao_path), $SLACK_REVIEWER_BOT_TOKEN or
+# ~/.config/specify/autopilot/slack-reviewer-token (mode 600), and invite it to
+# the project's channel (/invite @autopilot reviewer).
+#
+# It only posts and reacts as the Reviewer: it reads nothing. The Conductor's app
+# listens for the whole team, so you can @mention the Reviewer in the channel.
+# Without this app, the Reviewer posts through the Conductor's app under its name.
+display_information:
+  name: autopilot reviewer
+  description: The spec-kit autopilot's Reviewer. Posts its updates; you can @mention it.
+features:
+  bot_user:
+    display_name: autopilot reviewer
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - chat:write.customize
+      - reactions:write
+      - files:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

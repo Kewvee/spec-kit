@@ -142,6 +142,10 @@ Questions arrive **one at a time**, like a conversation. `watch` shows only the 
 - An answer: `AP conductor answer <QUESTION_ID> --text "<the decision, stated so a developer can apply it>" --rationale "<why>"`. Add `--applies-to epic` when only that epic is affected. It becomes a team decision.
 - A product decision: hand it to the product owner with `AP conductor answer <QUESTION_ID> --owner --why "<why it is theirs>" --text "<your recommendation>" --option "<A: consequence>" --option "<B: consequence>"`. It then comes to you as `questions_for_human`.
 
+### A message from the product owner (`owner_messages`)
+
+With a Slack app per role, the product owner talks to you by @mentioning the Conductor, by writing in the run thread, or by writing in the channel without mentioning anyone. Each such message comes back from `watch` once, with its `id` and `thread`. Answer it in its thread, briefly: `AP chat reply --to <id> "<text>"`. Then act on it: post guidance with `say`, answer a question, or decide. A message for a developer (in its epic's thread, or @Developer) goes to that developer, not to you.
+
 ### A question for the product owner (`questions_for_human`)
 
 Go to **Answering questions** right away. The drive keeps the rest of the team working meanwhile.

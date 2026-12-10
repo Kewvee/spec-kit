@@ -51,7 +51,8 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
        owner_id: U0123ABCD
    ```
 4. Run `AP chat check --hello`. On problems, explain the fix and run it again. On success, the channel shows an "Autopilot connected" thread mentioning the user.
-5. Finish with **Switching and history** below.
+5. Optional, so the user can @mention the Reviewer and the Developer: one more app for each, from `.specify/extensions/autopilot/chat/slack-reviewer-manifest.yml` and `slack-developer-manifest.yml`. Install each, invite it to the channel, and store its own Bot User OAuth Token the same way. The token goes in OpenBao at the path named by `chat.slack.roles.<role>.openbao_path`, in `$SLACK_REVIEWER_BOT_TOKEN` / `$SLACK_DEVELOPER_BOT_TOKEN`, or in `~/.config/specify/autopilot/slack-<role>-token` (mode 600). Run `AP chat check` again: its `roles` part names each app's bot. Without these apps, both roles post through the Conductor's app under their names, and only threads (no @mentions) route messages.
+6. Finish with **Switching and history** below.
 
 ## connect discord
 

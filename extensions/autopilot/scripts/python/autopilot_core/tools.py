@@ -284,7 +284,8 @@ def mark_read(root: Path, role: str, keys: list[str]) -> list[dict[str, Any]]:
         messages = chat.load_thread(root, key)
         start = int(seen.get(key, 0))
         for message in messages[start:]:
-            if message.get("author") == "owner" and message.get("kind") in ("note", "answer"):
+            if message.get("author") == "owner" and message.get("kind") in ("note", "answer") \
+                    and chat.addressed(message, role):
                 fresh.append({"id": message["id"], "at": message.get("at"), "thread": key, "text": message["text"]})
                 if message.get("origin"):
                     _react(root, key, role, message["id"], "white_check_mark")
@@ -317,7 +318,7 @@ def unread_owner_notes(root: Path, role: str, key: str, older_than: float, now: 
 
     late = []
     for message in chat.load_thread(root, key)[int(seen.get(key, 0)):]:
-        if message.get("author") != "owner" or message.get("kind") != "note":
+        if message.get("author") != "owner" or message.get("kind") != "note" or not chat.addressed(message, role):
             continue
         try:
             at = datetime.fromisoformat(str(message.get("at"))).timestamp()

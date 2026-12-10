@@ -96,3 +96,13 @@ def test_the_plan_headline_shows_the_run_name_first(make_project):
     config = load_config(root)
     first = bridge_mod.plan_text(config, state, root).splitlines()[0]
     assert first == f"**{run}** · Demo Reports"
+
+
+def test_an_epic_thread_of_a_named_run_is_recognised(make_project):
+    from autopilot_core import chat
+
+    root = make_project([_epic("E1", "alpha")])
+    run = _cli(root, "plan-check", "--name", "market-data")[1]["run_id"]
+    assert bridge_mod._epic_of(root, chat.epic_thread(run, "E1")) == "E1"
+    assert bridge_mod._epic_of(root, chat.run_thread(run)) is None
+    assert bridge_mod._epic_of(root, "r0101-other-run-E1") is None

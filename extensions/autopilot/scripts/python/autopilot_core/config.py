@@ -128,7 +128,17 @@ DEFAULTS: dict[str, Any] = {
         # No ticked task and no changed file for this long: report the epic as stuck.
         "stuck_minutes": 30,
         "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN",
-                  "openbao_path": "", "openbao_field": "token"},
+                  "openbao_path": "", "openbao_field": "token",
+                  # One Slack app per role, so each can be @mentioned. The bot token above is
+                  # the Conductor's. A role without a token of its own posts through the
+                  # Conductor's app under its name, as before. Only IDs and references here.
+                  "roles": {
+                      "conductor": {"user_id": ""},
+                      "reviewer": {"user_id": "", "token_env": "SLACK_REVIEWER_BOT_TOKEN",
+                                   "openbao_path": "", "openbao_field": "token"},
+                      "developer": {"user_id": "", "token_env": "SLACK_DEVELOPER_BOT_TOKEN",
+                                    "openbao_path": "", "openbao_field": "token"},
+                  }},
         "discord": {"forum_channel_id": "", "owner_id": "", "token_env": "DISCORD_BOT_TOKEN",
                     "openbao_path": "", "openbao_field": "token"},
         # Optional: read the bot token from OpenBao (KV v2) when a provider's
@@ -138,6 +148,9 @@ DEFAULTS: dict[str, Any] = {
     },
 }
 
+
+# The roles that can have a Slack app of their own (design/team-chat-v2.md §3).
+ROLE_NAMES = ("conductor", "reviewer", "developer")
 
 # Claude Code permission modes an unattended agent can work in. "" = the project's settings.
 PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "")
@@ -313,6 +326,23 @@ def _validate(config: dict[str, Any], path: Path) -> None:
         raise ConfigError(f"{path}: chat.status_max_chars must be a whole number from 60 to 280")
     if not isinstance(chat.get("broadcast_status"), bool):
         raise ConfigError(f"{path}: chat.broadcast_status must be true or false")
+    roles = chat.get("slack", {}).get("roles") if isinstance(chat.get("slack"), dict) else None
+    if not isinstance(roles, dict) or set(roles) - set(ROLE_NAMES):
+        raise ConfigError(f"{path}: chat.slack.roles may only hold {', '.join(ROLE_NAMES)}")
+    for role, section in roles.items():
+        allowed = set(DEFAULTS["chat"]["slack"]["roles"][role])
+        if not isinstance(section, dict) or set(section) - allowed:
+            raise ConfigError(f"{path}: chat.slack.roles.{role} may only set {', '.join(sorted(allowed))}")
+        for k, value in section.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                section[k] = value = str(value)
+            if not isinstance(value, str):
+                raise ConfigError(f"{path}: chat.slack.roles.{role}.{k} must be a string")
+            if _looks_secret(value) or (k in ("user_id", "token_env", "openbao_field") and len(value) > 60):
+                raise ConfigError(f"{path}: chat.slack.roles.{role} looks like it holds a token; tokens never go in "
+                                  "config (use OpenBao, the token_env variable or the token file)")
+        if section.get("user_id") and not re.fullmatch(r"[UWB][A-Z0-9]{6,}", section["user_id"]):
+            raise ConfigError(f"{path}: chat.slack.roles.{role}.user_id should be the bot's member ID (U0123ABCD)")
     for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field")),
                            ("discord", ("forum_channel_id", "owner_id", "token_env", "openbao_path", "openbao_field"))):
         section = chat.get(provider)
@@ -321,10 +351,11 @@ def _validate(config: dict[str, Any], path: Path) -> None:
                 value = section.get(k)
                 if isinstance(value, int) and not isinstance(value, bool):
                     section[k] = str(value)  # an unquoted Discord ID is still an ID
+        values = {k: v for k, v in section.items() if k != "roles"} if isinstance(section, dict) else {}
         if not isinstance(section, dict) or not all(isinstance(section.get(k, ""), str) for k in keys):
             raise ConfigError(f"{path}: chat.{provider} must map {', '.join(keys)} to strings")
         short = [section.get(k, "") for k in (*keys[:2], "token_env", "openbao_field")]
-        if any(_looks_secret(v) for v in section.values()) or any(len(str(v)) > 60 for v in short):
+        if any(_looks_secret(v) for v in values.values()) or any(len(str(v)) > 60 for v in short):
             raise ConfigError(f"{path}: chat.{provider} looks like it holds a token; tokens never go in config "
                               f"(use OpenBao, the {section.get('token_env') or 'token_env'} variable or the token file)")
     bao = chat.get("openbao")

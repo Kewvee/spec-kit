@@ -2,6 +2,21 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.10] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 3 of 5: one Slack app per role, routed by real @mentions.
+
+### Added
+
+- **Role apps (optional).** The Reviewer and the Developer can each have their own Slack app (`chat/slack-reviewer-manifest.yml`, `chat/slack-developer-manifest.yml`), so you can @mention them. Their tokens come from `chat.slack.roles.<role>`: OpenBao `openbao_path`, `token_env`, or `~/.config/specify/autopilot/slack-<role>-token`. Without them, a role posts through the Conductor's app as before.
+- **Mention-only routing.** With role apps, an owner message counts for a role only through a real @mention, a reply in that role's own thread, or (for the Conductor) a channel message that mentions nobody. A name typed as text is not a mention. A top-level @Developer goes to the running epic, or gets "No epic is running right now". Journal messages record who they are for (`meta.to`).
+- **The Conductor hears the owner.** `conductor watch` returns `owner_messages` for the Conductor, which it answers with `chat reply`. Run-thread notes reach the developers only when they @mention the Developer (with role apps).
+- `chat check` reports each role app's bot; `health.json` lists each app and the transport (no tokens).
+
+### Fixed
+
+- In a named run (`r1210-market-data`), a plain reply in an epic thread was not recognised as that epic's, so it could not answer the epic's only open product question.
+
 ## [1.4.5-autopilot.9] - 2026-12-10
 
 > **Experimental.** Personal fork release. Team chat v2, step 2 of 5: channel tools for agents, and receipts.
