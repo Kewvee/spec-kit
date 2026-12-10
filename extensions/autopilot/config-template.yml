@@ -52,6 +52,15 @@ pipe:
 
 run:
   max_parallel: 2
+  # Gate 2, the final merge into the base branch. owner: you approve it (the
+  # default). verified: it merges without you when the engine verifies it: every
+  # epic merged, gates and reviews passed, the combination re-tested, the
+  # conductor's final review passed, nothing open, and no owner-only change (a
+  # new dependency, a deleted file, or a path below). Otherwise you approve.
+  land_approval: owner
+  # Paths whose change always needs you, on top of migrations, *.sql,
+  # OpenAPI / JSON-schema files and protobufs. Example: ["src/api/public/**"]
+  owner_only_paths: []
   # No new pipe starts after this many minutes; running pipes finish.
   timeout_minutes: 480
   # Cost ceiling: estimated agent invocations for the whole run. A pipe reserves

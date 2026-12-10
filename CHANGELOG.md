@@ -2,6 +2,26 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.12] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 5 of 5: approvals in the owner's own words, and gate 2 without the owner when verified.
+
+### Added
+
+- **Approvals in your own words.** `approve plan|land --evidence <message id>`: the conductor's session records a verdict it read from a reply such as "looks good, go ahead". The engine accepts it only for a message the owner wrote in the chat, in this run's thread, after the plan or report was posted, and not used for another verdict. It stores the owner's words with the verdict. Without an open conductor session, the bridge answers with the exact phrase to use. The exact phrase still works.
+- **`run.land_approval: verified` (opt-in; the default stays `owner`).** **This changes gate 2:** the final merge goes ahead without the owner when the engine verifies all of these:
+  - every epic merged with a passing gate and review;
+  - the combination is re-tested by `land`;
+  - the conductor's final review passed for that exact integration head (`autopilot.py final-review`);
+  - no question is open;
+  - nothing is owner-only: no new dependency, no deleted file, and no change under `run.owner_only_paths` or the default schema paths (migrations, `*.sql`, OpenAPI / JSON-schema, protobuf).
+
+  Otherwise the owner gets one line with the reasons and approves as before. The approval is recorded as `conductor (verified)` with its evidence. Use `autopilot.py land --verified`. The drive tries it when it finishes and no conductor session is open.
+
+### Changed
+
+- With `verified`, the final report says the conductor merges once its review passes, instead of asking for `approve land`.
+
 ## [1.4.5-autopilot.11] - 2026-12-10
 
 > **Experimental.** Personal fork release. Team chat v2, step 4 of 5: Slack Socket Mode.

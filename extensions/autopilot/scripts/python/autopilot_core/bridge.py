@@ -349,6 +349,13 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001 - a failed command must not take the bridge down
             reply, ok = f"That command failed: {public_text(self.root, exc, 300)}", False
         reply = reply or (routed if action is None else "")
+        if action is None and not reply and key.startswith("run-") and not conductor_live(self.root):
+            stage = driver.run_status(self.root)["stage"]
+            gate = {"awaiting-plan-approval": "plan", "awaiting-land": "land"}.get(stage)
+            if gate:
+                run = key[len("run-"):]
+                reply = (f"Noted. The conductor reads replies in your own words when its session is open; "
+                         f"to decide now, reply `approve {gate} {run}` or `reject {gate} {run} <why>`.")
         if reply:
             chat.post(self.root, key, CONDUCTOR if self.roles else "autopilot", reply, kind="reply")
         try:
@@ -706,8 +713,24 @@ def render_event(root: Path, config: dict[str, Any], state: dict[str, Any], even
         return [_message(run_key, CONDUCTOR, plan_text(config, state, root), "plan", True, **meta)]
     if name in ("approved", "rejected"):
         via = event.get("via", "")
+        if via == "verified":
+            merged = sum(1 for e in state["epics"].values() if e["status"] == "merged")
+            return [_status(run_key, CONDUCTOR, f"🏁 Merging {run} into {state['base_branch']} without you: {merged} "
+                            "epics, tests green, reviews and the final review passed, nothing owner-only",
+                            limit, **meta)]
         text = f"The {event.get('gate')} was {name} by the product owner" + (f" ({via})." if via else ".")
         return [_message(run_key, CONDUCTOR, text, "approval", **meta)]
+    if name == "final-review":
+        word = "passed" if event.get("verdict") == "pass" else "found problems"
+        return [_message(run_key, CONDUCTOR, f"🔍 My final review of the whole change against the specs {word}.",
+                         "review", **meta)]
+    if name == "land-needs-owner":
+        reasons = [public_text(root, str(r), 200) for r in event.get("reasons") or []]
+        first = reasons[0] if reasons else "it could not be verified"
+        detail = "The final merge needs you:\n" + "\n".join(f"• {r}" for r in reasons[:6])
+        return [_status(run_key, CONDUCTOR, f"🛑 Merge into {state['base_branch']} needs you: {first}", limit,
+                        mention=True, **meta),
+                _message(run_key, CONDUCTOR, detail + f"\nReply in your own words, or `approve land {run}`.", **meta)]
     if name == "drive":
         return [_message(run_key, CONDUCTOR, f"The team is starting: {event.get('epics')} epic(s), up to "
                          f"{event.get('max_parallel')} at a time. Each developer opens a thread for their epic; "
@@ -866,6 +889,19 @@ def plan_text(config: dict[str, Any], state: dict[str, Any], root: Path | None =
     return "\n".join(lines)
 
 
+def conductor_live(root: Path) -> bool:
+    from .conductor import is_live
+
+    return is_live(root)
+
+
+def _land_approval(root: Path) -> str:
+    try:
+        return str(driver.load_config(root)["run"].get("land_approval", "owner"))
+    except Exception:  # noqa: BLE001 - the report must render whatever the config says
+        return "owner"
+
+
 def report_text(root: Path, state: dict[str, Any]) -> str:
     run = driver.run_id(state)
     summary = driver.status_summary(state)
@@ -876,8 +912,13 @@ def report_text(root: Path, state: dict[str, Any]) -> str:
     for epic in stuck:
         lines.append(f"• {epic['id']} {epic['status']}: {public_text(root, epic['reason'], 200)}")
     if summary["counts"].get("merged"):
-        lines += ["", f"Merged work is on `{state['integration_branch']}`. Report: `.specify/autopilot/report.md`.",
-                  f"Reply `approve land {run}` to merge it into `{state['base_branch']}`, or `reject land {run} <why>`."]
+        lines += ["", f"Merged work is on `{state['integration_branch']}`. Report: `.specify/autopilot/report.md`."]
+        if _land_approval(root) == "verified":
+            lines.append(f"I merge it into `{state['base_branch']}` myself once my final review passes and nothing "
+                         f"needs you; otherwise I ask you. To stop it, reply `reject land {run} <why>`.")
+        else:
+            lines.append(f"Reply `approve land {run}` to merge it into `{state['base_branch']}`, "
+                         f"or `reject land {run} <why>`.")
     else:
         lines.append("Nothing merged, so there is nothing to land.")
     return "\n".join(lines)

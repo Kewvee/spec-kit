@@ -1,5 +1,5 @@
 ---
-description: "Conductor: take the requirements to merged, verified code. Plans epics, asks you to approve the plan, runs parallel gated pipes unattended, then asks you to approve the final merge"
+description: "Conductor: take the requirements to merged, verified code. Plans epics, asks you to approve the plan, runs parallel gated pipes unattended, then asks you to approve the final merge (or, with run.land_approval: verified, merges verified work itself)"
 ---
 
 # Autopilot Run
@@ -78,6 +78,10 @@ Present the plan from `.specify/autopilot/dag.md`, `epics.md` and `program.md`:
 - The cost ceiling: worst case `epics × (3 + 3 × pipe.max_iterations)` agent calls against `run.max_agent_calls`, plus `run.max_parallel` and the time limits from `.specify/extensions/autopilot/autopilot-config.yml`.
 
 If a team chat is connected (`chat.provider` is not `none`; set up with `__SPECKIT_COMMAND_AUTOPILOT_CHAT__`), the plan is also posted in the run's thread there, and the user may approve in either place. An approval given in the chat app shows up as `approvals.plan` in `AP status`; do not record it twice.
+
+**Replies in their own words, in the chat.** The product owner may answer in the run thread as they would in this conversation ("looks good, go ahead", "no, split E2 first"). Each such reply reaches you through `conductor watch` (`owner_messages`, each with an `id`). Read its meaning:
+- A clear approval or rejection of the plan now on the table: `AP approve plan --evidence <id>`, adding `--reject --note "<their reason>"` for a rejection. The engine checks that the message is the owner's own, in this run's thread, written after the plan was posted, and not used before. Never cite anything else.
+- Anything unclear: reply with one short question (`AP chat reply --to <id> "Approve the plan for <run> and start <n> developers?"`) and record nothing until they answer.
 
 Then ask the user to **approve**, **change** something, or **cancel**. This gate is the user's decision:
 
@@ -172,7 +176,12 @@ Run `AP report`, then present `.specify/autopilot/report.md`:
 
 If nothing merged, say so and stop. Otherwise ask the user to **approve the merge into the base branch** or **hold**. The same approval rules as gate 1 apply.
 
-On approval, run `AP approve land --run <run_id>`: it records the verdict and lands. If the base branch moved during the run, it first merges and verifies the combination in a scratch worktree and only fast-forwards to that verified commit. On hold, run `AP approve land --reject --note "<why>"`. If landing reports the wrong branch checked out or uncommitted changes, explain and ask before switching branches or committing. Report the landed commit and suggest deleting merged epic branches and worktrees (`git worktree remove`, `git branch -d`). Ask before doing it.
+**When `run.land_approval` is `verified`** (see `autopilot-config.yml`), the final merge goes ahead without the product owner once it is verified. This changes gate 2: do the following instead of asking.
+1. Review the whole change against the specs yourself, as an independent reviewer would. Use `git diff <base>...<integration>` and every merged epic's `spec.md` and acceptance scenarios. Check that each requirement is met and nothing outside them changed.
+2. Record your verdict: `AP final-review --verdict pass|fail --summary "<what you checked and found>"`. Record `fail` for any real gap, and tell the product owner what it is.
+3. Run `AP land --verified`. The engine lands only when every epic merged with a passing gate and review, nothing is open, your final review passed for this exact integration head, and nothing in the change is owner-only: a new dependency, a deleted file, or a public interface or schema path (`run.owner_only_paths`). Otherwise it reports `needs_owner` with the reasons. Then ask the product owner as below, naming those reasons.
+
+When it is `owner`, or the verified merge needs the owner: on approval, run `AP approve land --run <run_id>`, or `AP approve land --evidence <id>` for a reply in their own words in the chat. It records the verdict and lands. If the base branch moved during the run, it first merges and verifies the combination in a scratch worktree and only fast-forwards to that verified commit. On hold, run `AP approve land --reject --note "<why>"`. If landing reports the wrong branch checked out or uncommitted changes, explain and ask before switching branches or committing. Report the landed commit and suggest deleting merged epic branches and worktrees (`git worktree remove`, `git branch -d`). Ask before doing it.
 
 ## Rules
 

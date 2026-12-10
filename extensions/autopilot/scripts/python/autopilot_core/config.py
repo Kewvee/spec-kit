@@ -81,6 +81,15 @@ DEFAULTS: dict[str, Any] = {
         # Code's safety classifier approve normal work and block risky actions;
         # "" leaves it to the project's own Claude Code settings.
         "agent_permission_mode": "auto",
+        # Gate 2, the final merge into the base branch. "owner": the product owner approves it.
+        # "verified": it merges without the owner when the engine verifies it (every epic merged,
+        # gates and reviews passed, the combination re-tested, the conductor's final review passed,
+        # nothing open, and no owner-only change); otherwise the owner approves as before.
+        "land_approval": "owner",
+        # Paths whose change always needs the owner (public interfaces, schemas), on top of
+        # migrations, *.sql, OpenAPI / JSON-schema files and protobufs. A new dependency and a
+        # deleted file always need the owner too.
+        "owner_only_paths": [],
         "reviewer_model": "",
         "lead_model": "",
         "sync_paths": [
@@ -317,6 +326,11 @@ def _validate(config: dict[str, Any], path: Path) -> None:
             raise ConfigError(f"{path}: run.{key} must be a string")
     if not config["run"]["specify_command"].strip():
         raise ConfigError(f"{path}: run.specify_command must not be empty")
+    if config["run"]["land_approval"] not in ("owner", "verified"):
+        raise ConfigError(f"{path}: run.land_approval must be owner or verified")
+    owner_only = config["run"]["owner_only_paths"]
+    if not isinstance(owner_only, list) or not all(isinstance(p, str) and p.strip() for p in owner_only):
+        raise ConfigError(f"{path}: run.owner_only_paths must be a list of path patterns")
     if config["run"]["agent_permission_mode"] not in PERMISSION_MODES:
         raise ConfigError(f"{path}: run.agent_permission_mode must be one of "
                           + ", ".join(repr(m) for m in PERMISSION_MODES))

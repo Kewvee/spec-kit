@@ -797,6 +797,29 @@ def approval(root: Path, state: dict[str, Any], gate: str) -> dict[str, Any] | N
     return verdict if isinstance(verdict, dict) else None
 
 
+def _evidence_problem(root: Path, state: dict[str, Any], gate: str, message_id: str,
+                      approvals: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """A free-form approval must cite a message the product owner wrote, in this run's thread,
+    after the gate opened, not used for another verdict. ("" and the cited message when it does.)"""
+    run_key = chat.run_thread(run_id(state))
+    messages = chat.load_thread(root, run_key)
+    index = next((i for i, m in enumerate(messages) if m.get("id") == message_id), None)
+    if index is None:
+        return f"message {message_id} is not in this run's thread", {}
+    message = messages[index]
+    if message.get("author") != "owner" or not message.get("origin"):
+        return "only a message the product owner wrote in the chat counts (not a bot's, a peer's or an agent's)", {}
+    opener = "plan" if gate == "plan" else "report"
+    opened = [i for i, m in enumerate(messages) if m.get("kind") == opener]
+    if not opened or index < opened[-1]:
+        return f"the message was written before the {gate} was put to the owner", {}
+    used = {v.get("evidence", {}).get("id") for v in approvals.values() if isinstance(v, dict)}
+    if message_id in used:
+        return "that message was already used for another verdict", {}
+    return "", {"id": message_id, "text": message["text"][:500], "ref": message["origin"].get("ref", ""),
+                "at": message.get("at", "")}
+
+
 def approved(root: Path, state: dict[str, Any], gate: str) -> bool:
     verdict = approval(root, state, gate)
     return bool(verdict and verdict.get("verdict") == "approved")
@@ -814,6 +837,7 @@ def approve(
     expected_run: str = "",
     cli: Path | None = None,
     act: bool = True,
+    evidence: str = "",
 ) -> tuple[int, dict[str, Any]]:
     """Record the product owner's verdict on a gate; on approval, act on it.
 
@@ -841,8 +865,15 @@ def approve(
     data = read_json_lenient(_approvals_path(root), {}) or {}
     if not isinstance(data, dict) or data.get("run_id") != current:
         data = {"run_id": current}
+    cited: dict[str, Any] = {}
+    if evidence:
+        problem, cited = _evidence_problem(root, state, gate, evidence, data)
+        if problem:
+            return 1, {"ok": False, "error": f"not recorded: {problem}"}
+        by, via = "product owner (in their own words, read by the conductor)", f"{via} (free-form)"
     verdict = "approved" if accept else "rejected"
-    data[gate] = {"verdict": verdict, "by": by, "via": via, "note": note.strip(), "at": now_iso()}
+    data[gate] = {"verdict": verdict, "by": by, "via": via, "note": note.strip(), "at": now_iso(),
+                  **({"evidence": cited} if cited else {})}
     write_json(_approvals_path(root), data)
     log(root, verdict, gate=gate, run=current, via=via)
     result: dict[str, Any] = {"ok": True, "gate": gate, "run_id": current, "verdict": verdict}
@@ -874,9 +905,17 @@ def drive(root: Path, config: dict[str, Any], integration: str = "", pipe_runner
     except LockHeld as exc:
         raise DriverError(f"a drive is already running (pid {exc.owner.get('pid')}, since {exc.owner.get('started_at')})") from exc
     try:
-        return _drive(root, config, integration, pipe_runner)
+        code, summary = _drive(root, config, integration, pipe_runner)
     finally:
         lock.release()
+    if config["run"].get("land_approval") == "verified" and run_status(root)["stage"] == "awaiting-land":
+        # Outside the drive's lock: land refuses while a drive runs.
+        if conductor.is_live(root):
+            summary["land"] = {"landed": False, "reason": "the conductor's session does the final review, "
+                               "then `land --verified`"}
+        else:
+            summary["land"] = verified_land(root, config)[1]
+    return code, summary
 
 
 def drive_detached(root: Path, cli: Path, integration: str) -> tuple[int, dict[str, Any]]:
@@ -1465,8 +1504,114 @@ def _verified_candidate(
         git(root, "worktree", "remove", "--force", str(scratch), check=False)
 
 
+# ── gate 2 without the owner: a verified merge (design/team-chat-v2.md §7a) ─────
+
+DEPENDENCY_FILES = ("pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt", "requirements*.in", "Pipfile",
+                    "Pipfile.lock", "poetry.lock", "uv.lock", "package.json", "package-lock.json", "yarn.lock",
+                    "pnpm-lock.yaml", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock",
+                    "composer.json", "composer.lock", "pom.xml", "build.gradle", "build.gradle.kts")
+OWNER_ONLY_DEFAULTS = ("migrations/*", "*/migrations/*", "*.sql", "*openapi*.yaml", "*openapi*.yml",
+                       "*openapi*.json", "*.proto", "*schema*.json")
+FINAL_REVIEW = "final-review.json"
+
+
+def owner_only_changes(root: Path, state: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """What in the run's whole change only the product owner may accept: new dependencies,
+    deleted files, public interfaces and schemas."""
+    import fnmatch
+
+    span = f"{state['base_commit']}...{state['integration_branch']}"
+    patterns = [*OWNER_ONLY_DEFAULTS, *config["run"].get("owner_only_paths", [])]
+    reasons: list[str] = []
+    for line in git(root, "diff", "--name-status", "--no-renames", span).splitlines():
+        status, _, path = line.partition("\t")
+        name = path.rsplit("/", 1)[-1]
+        if status.startswith("D"):
+            reasons.append(f"deletes {path}")
+            continue
+        if any(fnmatch.fnmatch(name, pattern) for pattern in DEPENDENCY_FILES):
+            added = [l for l in git(root, "diff", span, "--", path).splitlines()
+                     if l.startswith("+") and not l.startswith("+++") and l[1:].strip()]
+            if added:
+                reasons.append(f"changes dependencies in {path}")
+            continue
+        if any(fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(name, pattern) for pattern in patterns):
+            reasons.append(f"changes {path} (a public interface or schema)")
+    return reasons
+
+
+def record_final_review(root: Path, verdict: str, summary: str) -> tuple[int, dict[str, Any]]:
+    """The conductor's review of the whole integration diff against the specs (condition 4)."""
+    if verdict not in ("pass", "fail"):
+        return 1, {"ok": False, "error": "the verdict is pass or fail"}
+    if not summary.strip():
+        return 1, {"ok": False, "error": "say what you checked: --summary"}
+    state = load_state(root)
+    data = {"run_id": run_id(state), "verdict": verdict, "summary": mask_secrets(summary.strip())[:2000],
+            "integration_head": git(root, "rev-parse", state["integration_branch"]), "by": "conductor", "at": now_iso()}
+    write_json(ensure_state_dir(root) / FINAL_REVIEW, data)
+    log(root, "final-review", run=data["run_id"], verdict=verdict)
+    return 0, {"ok": True, **data}
+
+
+def verification_problems(root: Path, state: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """Why the final merge is not verified (empty: it is). Checked by the engine, not taken on an agent's word."""
+    problems: list[str] = []
+    for epic in state["epics"].values():
+        if epic["status"] != "merged":
+            problems.append(f"{epic['id']} is {epic['status']}, not merged")
+            continue
+        pipe = _pipe_state(epic) or {}
+        last = (pipe.get("history") or [{}])[-1]
+        if pipe.get("status") != "passed" or not last.get("checks_passed"):
+            problems.append(f"{epic['id']} has no passing gate on record")
+        elif config["gate"].get("require_review", True) and ((last.get("review") or {}).get("blocking", 1) != 0
+                                                              or not (last.get("review") or {}).get("valid")):
+            problems.append(f"{epic['id']} has no passing review on record")
+    if human_questions(root):
+        problems.append("a question waits for the product owner")
+    if conductor.open_questions(checkouts(root)):
+        problems.append("a developer question is unanswered")
+    final = read_json_lenient(ensure_state_dir(root) / FINAL_REVIEW, {}) or {}
+    head = git(root, "rev-parse", state["integration_branch"])
+    if final.get("run_id") != run_id(state) or final.get("verdict") != "pass":
+        problems.append("the conductor's final review of the whole change has not passed")
+    elif final.get("integration_head") != head:
+        problems.append("the integration branch changed after the final review")
+    problems += owner_only_changes(root, state, config)
+    return problems
+
+
+def verified_land(root: Path, config: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Gate 2 without the owner (``run.land_approval: verified``): land only when every condition holds."""
+    if config["run"].get("land_approval") != "verified":
+        return 1, {"landed": False, "reason": "run.land_approval is owner: the product owner approves the final merge"}
+    state = load_state(root)
+    if run_status(root)["stage"] != "awaiting-land":
+        return 1, {"landed": False, "reason": f"the final merge is not open (stage: {run_status(root)['stage']})"}
+    if approval(root, state, "land"):
+        return 1, {"landed": False, "reason": "the product owner already decided on the final merge"}
+    problems = verification_problems(root, state, config)
+    if problems:
+        log(root, "land-needs-owner", run=run_id(state), reasons=problems[:6])
+        return 1, {"landed": False, "verified": False, "needs_owner": problems}
+    evidence = {"final_review": read_json_lenient(ensure_state_dir(root) / FINAL_REVIEW, {}),
+                "epics": [e["id"] for e in state["epics"].values()], "owner_only_changes": []}
+    data = read_json_lenient(_approvals_path(root), {}) or {}
+    if not isinstance(data, dict) or data.get("run_id") != run_id(state):
+        data = {"run_id": run_id(state)}
+    data["land"] = {"verdict": "approved", "by": "conductor (verified)", "via": "verified", "note": "",
+                    "evidence": evidence, "at": now_iso()}
+    write_json(_approvals_path(root), data)
+    log(root, "approved", gate="land", run=run_id(state), via="verified")
+    code, out = land(root, config)
+    if code != 0:
+        log(root, "land-needs-owner", run=run_id(state), reasons=[f"verified, but landing failed: {out.get('reason')}"])
+    return code, {**out, "verified": True}
+
+
 ARCHIVED = ("state.json", "epics.json", "epics.md", "program.md", "dag.md", "report.md", "approvals.json",
-            "log.jsonl", "run-config.json")
+            "log.jsonl", "run-config.json", FINAL_REVIEW)
 
 
 def new_run(root: Path) -> tuple[int, dict[str, Any]]:

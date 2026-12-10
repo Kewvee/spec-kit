@@ -18,6 +18,7 @@ requirements (docs/requirements)
   MERGE       one epic at a time into the run's integration branch, re-verified after each merge
       │
   ◆ human gate: approve the final merge (report.md) → land into the base branch
+    (run.land_approval: verified → lands without you when the engine verifies it)
 ```
 
 ## Principles
@@ -80,7 +81,7 @@ You drive the whole autopilot from your agent's chat:
 | Command | Purpose |
 | --- | --- |
 | `/speckit.autopilot.setup` | Once per project: install the workflows, fill the gate from `AGENTS.md` / CI, prove it is green, set limits, commit the setup |
-| `/speckit.autopilot.run` | The conductor: preflight, plan epics, **gate 1** (approve the plan in chat), start the unattended drive, **gate 2** (approve the final merge), land. Run it again at any time to continue an interrupted run. `stop` halts new pipes |
+| `/speckit.autopilot.run` | The conductor: preflight, plan epics, **gate 1** (approve the plan in chat), start the unattended drive, **gate 2** (approve the final merge, or with `run.land_approval: verified` a verified merge without you), land. Run it again at any time to continue an interrupted run. `stop` halts new pipes |
 | `/speckit.autopilot.status` | Read-only: stage, epic table, budget, recent events, and the evidence-based cause of any failure |
 | `/speckit.autopilot.recover` | Act as the human in the loop: diagnose failed or escalated epics, fix them with your approval, reset them and resume |
 | `/speckit.autopilot.chat` | Connect the team to Slack or Discord (one at a time), switch, disconnect, or check the connection |
@@ -177,6 +178,15 @@ The team's conversation can be followed and steered from one chat app. Each run 
 - **Agents' chat tools.** Agents never hold a token: their tools only write to the journal, and the bridge posts. They are `autopilot.py chat post`, `reply --to <id>`, `react --to <id> <emoji>` (✅ 👀 ⚠️ 🛑 👍 ❓), `upload <file>`, `inbox` and `ping`. Who is speaking comes from the drive's environment: a developer speaks only as itself, in its own epic's thread and the run thread. An upload must be inside the checkout, not git-ignored (the autopilot's reports excepted), not secret-looking (`.env`, keys, `*token*` and the like), at most 1 MiB, and text or a png/jpg/gif image. Text is sent as a masked copy. Slack needs the `files:write` scope for attachments; without it the file is named in a text line instead. At most 30 tool posts per agent per hour.
 - **One app per role (Slack, optional).** Besides the Conductor's app, the Reviewer and the Developer can each have their own app (`chat/slack-reviewer-manifest.yml`, `chat/slack-developer-manifest.yml`), so you can @mention them. Their tokens come from `chat.slack.roles.<role>` (`openbao_path`, or `token_env`, or `~/.config/specify/autopilot/slack-<role>-token`). A role without a token posts through the Conductor's app under its name. The Conductor's app still listens for everyone and owns each thread's header. With role apps, a message counts for a role only through a real @mention, a reply in its own thread (the run thread is the Conductor's; an epic thread is its developer's), or a channel message that mentions nobody, which goes to the Conductor. A name typed as text is not a mention. A top-level @Developer goes to the epic that is running. The Conductor's session gets its messages from `conductor watch` (`owner_messages`) and answers with `chat reply`.
 - **Receipts.** Your note gets 👀 when the team has it and ✅ when the developer has read it (at its next step, or through `chat inbox`). If it is still unread after 30 minutes, the conductor says when the developer will read it. `ping` in any thread gets a `pong` from the bridge itself, with its last contact and what is pending.
+- **Approvals in your own words.** In the run thread you may answer the plan or the final merge as you would in a conversation ("looks good, go ahead"). The conductor's open session reads it and records it with `approve … --evidence <message id>`. The engine accepts that only for a message you wrote yourself, in this run's thread, after the plan or report was posted, and not used for another verdict. It stores your words with the verdict. When no conductor session is open, the bridge answers with the exact phrase to use. The exact phrase (`approve plan <run>`) always works.
+- **Gate 2 without you (`run.land_approval: verified`, opt-in).** This changes the rule that you approve the final merge. With `verified`, the conductor reviews the whole change against the specs (`final-review`) and runs `land --verified`. The engine merges into the base branch only when all of these hold:
+  - every epic merged with a passing gate and review;
+  - the combination is re-tested;
+  - the final review passed for that exact integration head;
+  - no question is open;
+  - nothing is owner-only: no new dependency, no deleted file, and no change under `run.owner_only_paths` or the default schema paths (migrations, `*.sql`, OpenAPI / JSON-schema, protobuf).
+
+  Otherwise you get one line saying why, and you approve as before. The approval is recorded as `conductor (verified)` with its evidence. If you wrote "the owner approves the final merge" in your own project instructions, update them.
 - **Usage limits.** When an agent stops because it hit its usage limit, the attempt does not count. The drive waits for the reset time the agent gave (or `pipe.quota_wait_minutes`), then resumes the failed step. After `pipe.max_quota_waits` waits in a row, it hands the epic to you.
 - **Summaries only.** Messages give the gate results per check and the reviewer's blocking findings in one line each. Raw test output, diffs and environment never leave the repository; messages name the report file instead.
 - **Flood guard.** At most `chat.max_posts_per_minute` posts per minute. A bigger backlog is folded into one digest message.

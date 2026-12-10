@@ -1,6 +1,15 @@
 # Design: team chat v2 (role bots, two-way, short status)
 
-Status: **draft for the owner's review**, 2026-12-10. Nothing here is built yet.
+Status: **built locally** in five steps (`1.4.5-autopilot.8` to `.12`), 2026-12-10, not yet
+released or tried against a live workspace. Where the build differs from this draft:
+
+- **Quota stalls** are detected when the agent's attempt ends with its usage-limit message (§10).
+- **The watchdog** reads the worktree, not the agent's live output (§10).
+- **The fold** of one line a minute applies to the developer's own lines; engine step and loop lines always go out (§10, criterion 8).
+- **Headless free-form approvals are not built.** Without a conductor session, the bridge answers a free-form reply at a gate with the exact phrase to use, and records nothing (§7).
+- **Direct messages** reach the Conductor's app only; the Reviewer's and Developer's apps do not listen (§3, §6).
+- **A changed shared contract in `program.md`** is not checked by the owner-only diff check (§7a): `program.md` is not in the integration diff. Public interface paths go in `run.owner_only_paths`.
+- **The role settings** are `chat.slack.roles.<role>` (`user_id`, `token_env`, `openbao_path`, `openbao_field`) rather than `bots:` (§11).
 Revised the same day with the owner's decisions:
 - one developer seat (§3);
 - progress lines while an epic runs (§10, with acceptance criteria);

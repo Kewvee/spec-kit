@@ -6,14 +6,16 @@ Usage (from the project root, or an epic worktree for the pipe commands):
   Conductor (main checkout)
     autopilot.py preflight [--requirements DIR] [--baseline]
     autopilot.py plan-check [--reset] [--name SLUG]
-    autopilot.py approve plan|land [--reject] [--note TEXT] [--run RUN_ID] [--no-act]
+    autopilot.py approve plan|land [--reject] [--note TEXT] [--run RUN_ID] [--no-act] [--evidence MSG_ID]
                                  the product owner's verdict; approving the plan
                                  starts a detached drive, approving land lands
     autopilot.py drive [--integration KEY] [--detach]   (needs an approved plan)
     autopilot.py status          stage, live drive, epic table, recent events
     autopilot.py stop | unstop   ask the drive to start no new pipes / undo
     autopilot.py report
-    autopilot.py land            (needs an approved final merge)
+    autopilot.py land [--verified]   (needs an approved final merge; --verified: run.land_approval
+                                 verified lands without the owner when every check holds)
+    autopilot.py final-review --verdict pass|fail --summary "..."   the conductor's whole-change review
     autopilot.py new-run         archive a finished run before planning the next
     autopilot.py reset EPIC_ID
     autopilot.py answer QUESTION_ID --text "..."   the product owner answers
@@ -91,9 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
     drv = sub.add_parser("drive")
     drv.add_argument("--integration", default=os.environ.get("AUTOPILOT_INTEGRATION", ""))
     drv.add_argument("--detach", action="store_true", help="start in the background and return immediately")
-    for name in ("status", "report", "land", "new-run", "stop", "unstop", "check-spec", "gate", "decide",
+    for name in ("status", "report", "new-run", "stop", "unstop", "check-spec", "gate", "decide",
                  "pipe-result", "checks"):
         sub.add_parser(name)
+    landing = sub.add_parser("land")
+    landing.add_argument("--verified", action="store_true",
+                         help="run.land_approval: verified: land without the owner when every check holds")
     appr = sub.add_parser("approve", help="record the product owner's verdict on a gate")
     appr.add_argument("gate", choices=["plan", "land"])
     appr.add_argument("--reject", action="store_true")
@@ -102,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
                       help="the run being approved: its ID or its name (must be the current run)")
     appr.add_argument("--via", default="agent chat")
     appr.add_argument("--no-act", action="store_true", help="only record: do not start the drive / land")
+    appr.add_argument("--evidence", default="",
+                      help="a free-form verdict: the journal ID of the owner's own message it rests on")
+    final = sub.add_parser("final-review", help="the conductor's review of the whole change against the specs")
+    final.add_argument("--verdict", required=True, choices=["pass", "fail"])
+    final.add_argument("--summary", required=True)
     reset = sub.add_parser("reset")
     reset.add_argument("epic_id")
     for name in ("consult", "record"):
@@ -263,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "approve":
             code, out = driver.approve(
                 root, config, args.gate, accept=not args.reject, via=args.via, note=args.note,
-                expected_run=args.run, cli=Path(__file__).resolve(), act=not args.no_act,
+                expected_run=args.run, cli=Path(__file__).resolve(), act=not args.no_act, evidence=args.evidence,
             )
             if code == 0 and not args.no_act:
                 out["chat"] = bridge.ensure_running(root, config)
@@ -277,7 +287,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             return _emit(*driver.report(root, config))
         if args.command == "land":
-            return _emit(*driver.land(root, config))
+            return _emit(*(driver.verified_land(root, config) if args.verified else driver.land(root, config)))
+        if args.command == "final-review":
+            return _emit(*driver.record_final_review(root, args.verdict, args.summary))
         if args.command == "reset":
             return _emit(*driver.reset_epic(root, config, args.epic_id))
         if args.command == "progress":
