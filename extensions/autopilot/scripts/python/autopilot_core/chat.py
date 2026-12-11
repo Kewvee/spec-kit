@@ -15,6 +15,7 @@ Writing here never touches the network: a chat outage never stops the team.
 One JSON object per line::
 
     {"id", "at", "thread", "author", "kind", "text", "meta", "mention_owner",
+     "status": true,                     # only on status lines: also sent to the channel
      "origin": {"provider", "ref"}}      # origin: only on messages from the chat app
 
 ``author`` is a role (``lead``, ``dev-<EPIC>``, ``reviewer``, ``autopilot``,
@@ -30,14 +31,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .util import STATE_DIR, ProcessLock, append_jsonl, ensure_state_dir, read_json_lenient
+from .util import STATE_DIR, ProcessLock, append_jsonl, ensure_state_dir, now_iso, read_json_lenient
 
 THREADS_DIR = "threads"
 CHAT_DIR = "chat"
 CONTEXT_LIMIT = 80   # messages rendered into an agent's thread.md
 CONTEXT_CLIP = 1500  # characters per message in thread.md
 KINDS = ("plan", "approval", "event", "question", "answer", "owner-question", "decision", "gate", "review",
-         "report", "note", "reply")
+         "report", "note", "reply", "status")
 
 
 def main_root(project_root: Path) -> Path:
@@ -108,9 +109,14 @@ def post(
     meta: dict[str, Any] | None = None,
     mention_owner: bool = False,
     origin: dict[str, str] | None = None,
+    status: bool = False,
 ) -> dict[str, Any]:
-    """Append one message to a thread journal. No network: the bridge delivers it."""
+    """Append one message to a thread journal. No network: the bridge delivers it.
+
+    ``status`` marks a one-line status line, which the bridge also sends to the channel.
+    """
     record: dict[str, Any] = {
+        "at": now_iso(),
         "id": _message_id(),
         "thread": thread,
         "author": author,
@@ -119,6 +125,8 @@ def post(
         "meta": {k: str(v) for k, v in (meta or {}).items() if v not in (None, "")},
         "mention_owner": mention_owner,
     }
+    if status:
+        record["status"] = True
     if origin:
         record["origin"] = origin
     append_jsonl(thread_path(root, thread), record)
@@ -183,6 +191,8 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
         lines += [f"- {_stamp(n)}: {' '.join(n['text'].split())[:CONTEXT_CLIP]}" for n in team_notes]
         lines.append("")
     lines += ["## This epic, oldest first", ""]
+    # Status lines are for the people following along; the developer has the real thing.
+    messages = [m for m in messages if m.get("kind") not in ("status", "react")]
     if not messages:
         lines.append("_Nothing yet: you are the first to work on this epic._")
     shown = messages[-CONTEXT_LIMIT:]
@@ -197,8 +207,20 @@ def render_thread(title: str, messages: list[dict[str, Any]], team_notes: list[d
     return "\n".join(lines).rstrip() + "\n"
 
 
+def addressed(message: dict[str, Any], role: str) -> bool:
+    """Whether an owner message is for ``role``. Without role apps nobody is named
+    (``to`` is empty): then it is for the developers, as it always was."""
+    to = [r for r in str(message.get("meta", {}).get("to", "")).split(",") if r]
+    if not to:
+        # One app for the whole team: the run thread is still the conductor's (its gates, its questions).
+        return role != "conductor" or str(message.get("thread", "")).startswith("run-")
+    return role in to or (role.startswith("dev-") and "developer" in to)
+
+
 def owner_notes(root: Path, key: str) -> list[dict[str, Any]]:
-    return [m for m in load_thread(root, key) if m["author"] == "owner" and m.get("kind") == "note"]
+    """The owner's notes in the run thread that the developers must follow (all, or those @Developer)."""
+    return [m for m in load_thread(root, key) if m["author"] == "owner" and m.get("kind") == "note"
+            and (addressed(m, "developer") or "developer" in str(m.get("meta", {}).get("to", "")))]
 
 
 def write_thread_context(root: Path, target_dir: Path, key: str, title: str, run_key: str | None = None) -> Path:

@@ -26,6 +26,7 @@ SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SECRET_PATTERNS = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "***"),
     (re.compile(r"xox[a-z]-[A-Za-z0-9-]+"), "***"),  # Slack tokens
+    (re.compile(r"xapp-[A-Za-z0-9-]+"), "***"),  # Slack app-level tokens (Socket Mode)
     (re.compile(r"[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}"), "***"),  # Discord bot tokens
     (re.compile(r"(?i)(webhooks/\d+/)[\w-]+"), r"\1***"),  # Discord webhook URLs
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16})\b"), "***"),

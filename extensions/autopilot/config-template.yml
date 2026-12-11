@@ -43,11 +43,24 @@ pipe:
   # up, or hand it to you. Epics that depend on it wait meanwhile.
   max_attempts: 3
   # Questions one developer may ask the conductor before the epic counts as
-  # under-specified and goes to a human.
+  # under-specified and goes to a human. They ask one at a time, in order.
   max_questions: 8
+  # An attempt stopped by the agent's usage limit waits for the reset (this long
+  # when the agent did not say when) and does not use up an attempt.
+  quota_wait_minutes: 30
+  max_quota_waits: 6
 
 run:
   max_parallel: 2
+  # Gate 2, the final merge into the base branch. owner: you approve it (the
+  # default). verified: it merges without you when the engine verifies it: every
+  # epic merged, gates and reviews passed, the combination re-tested, the
+  # conductor's final review passed, nothing open, and no owner-only change (a
+  # new dependency, a deleted file, or a path below). Otherwise you approve.
+  land_approval: owner
+  # Paths whose change always needs you, on top of migrations, *.sql,
+  # OpenAPI / JSON-schema files and protobufs. Example: ["src/api/public/**"]
+  owner_only_paths: []
   # No new pipe starts after this many minutes; running pipes finish.
   timeout_minutes: 480
   # Cost ceiling: estimated agent invocations for the whole run. A pipe reserves
@@ -102,8 +115,21 @@ chat:
   # approve both gates there with an exact written reply. none: off.
   # Set up with /speckit.autopilot.chat. Never put a token in this file.
   provider: none
+  # How your replies reach the team. auto: Slack Socket Mode when an app-level
+  # token is set (pushed within a second; an outbound connection only, no public
+  # URL), otherwise polling every poll_seconds. socket or poll forces one.
+  transport: auto
   poll_seconds: 20
   max_posts_per_minute: 20
+  # Status lines: one line each (at most this many characters) at every step and
+  # loop, also sent to the channel. Detail stays in the thread.
+  status_max_chars: 140
+  broadcast_status: true
+  # Silence limit: the longest a running epic may go without a status line
+  # before a fact-based one is posted for it.
+  progress_silence_minutes: 15
+  # No ticked task and no changed file for this long: reported as stuck.
+  stuck_minutes: 30
   slack:
     # The channel's ID (C0123ABCD). A private channel keeps the team's talk private.
     channel_id: ""
@@ -115,6 +141,29 @@ chat:
     # (e.g. spec-kit/autopilot/slack). When set, OpenBao is the only source.
     openbao_path: ""
     openbao_field: token
+    # Socket Mode: the Conductor app's app-level token (xapp-..., scope
+    # connections:write): $SLACK_APP_TOKEN, ~/.config/specify/autopilot/slack-app-token,
+    # or OpenBao (app_openbao_path, field app_openbao_field).
+    app_token_env: SLACK_APP_TOKEN
+    app_openbao_path: ""
+    app_openbao_field: app_token
+    # Optional: one Slack app per role, so you can @mention the Reviewer or the
+    # Developer (manifests in chat/). The token above is the Conductor's app. A
+    # role without a token of its own posts through it under its name. Only IDs
+    # and references here: never a token.
+    roles:
+      conductor:
+        user_id: ""            # filled by `chat check`, or the bot's member ID
+      reviewer:
+        user_id: ""
+        token_env: SLACK_REVIEWER_BOT_TOKEN   # or ~/.config/specify/autopilot/slack-reviewer-token
+        openbao_path: ""                      # e.g. spec-kit/autopilot/slack/reviewer
+        openbao_field: token
+      developer:
+        user_id: ""
+        token_env: SLACK_DEVELOPER_BOT_TOKEN  # or ~/.config/specify/autopilot/slack-developer-token
+        openbao_path: ""                      # e.g. spec-kit/autopilot/slack/developer
+        openbao_field: token
   discord:
     # The project's forum channel ID.
     forum_channel_id: ""

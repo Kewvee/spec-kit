@@ -49,8 +49,18 @@ PERMISSION_RE = re.compile(
     r"|permissions? prompt (?:blocked|was not answered))"
 )
 PERMISSION_TAIL_LINES = 25
+# What an agent CLI says when its usage quota or rate limit stopped it (Claude Code: "usage
+# limit reached", "5-hour limit reached ∙ resets 2pm", "You've hit your limit · resets 3am").
+# Also matched only against the end of the output.
+QUOTA_RE = re.compile(
+    r"(?i)(?:usage limit (?:reached|exceeded|hit)|(?:hit|reached) your (?:usage |rate )?limit"
+    r"|\b\d+-hour limit reached|weekly limit reached|rate_limit_error|insufficient_quota"
+    r"|quota (?:exceeded|exhausted|reached)|limit will reset)"
+)
+RESET_EPOCH_RE = re.compile(r"limit reached\|(\d{10})\b", re.IGNORECASE)
+RESET_CLOCK_RE = re.compile(r"(?i)\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b")
 # Failure kinds the drive records (see driver._settle).
-KINDS = ("infra", "permissions", "timeout", "paused", "gate-failed", "gate-escalated")
+KINDS = ("infra", "permissions", "timeout", "paused", "gate-failed", "gate-escalated", "quota")
 
 
 def conductor_dir(root: Path) -> Path:
@@ -82,9 +92,46 @@ def detach(root: Path) -> dict[str, Any]:
 
 
 def classify(error: str, detail: str) -> str:
-    """``permissions`` when the agent says its permission mode stopped it, else ``infra``."""
+    """``permissions`` when the agent says its permission mode stopped it, ``quota`` when its
+    usage limit did, else ``infra``."""
     tail = "\n".join(detail.strip().splitlines()[-PERMISSION_TAIL_LINES:])
-    return "permissions" if PERMISSION_RE.search(f"{error}\n{tail}") else "infra"
+    if PERMISSION_RE.search(f"{error}\n{tail}"):
+        return "permissions"
+    return "quota" if QUOTA_RE.search(f"{error}\n{tail}") else "infra"
+
+
+def quota_resume_at(text: str, now: float, default_minutes: int) -> float:
+    """When an agent's usage limit resets, from its own message; ``default_minutes`` from now otherwise.
+
+    Understands an epoch ("limit reached|1733824800") and a clock time ("resets 2pm",
+    "resets at 14:30", read in this machine's time zone). Never more than 6 hours ahead.
+    """
+    from datetime import datetime, timedelta
+
+    fallback = now + default_minutes * 60
+    found: float | None = None
+    epoch = RESET_EPOCH_RE.search(text)
+    if epoch:
+        found = float(epoch.group(1))
+    else:
+        clock = None
+        for clock in RESET_CLOCK_RE.finditer(text):
+            pass  # the last mention is the agent's latest word
+        if clock:
+            hour, minute, half = int(clock.group(1)), int(clock.group(2) or 0), (clock.group(3) or "").lower()
+            if half == "pm" and hour < 12:
+                hour += 12
+            elif half == "am" and hour == 12:
+                hour = 0
+            if hour < 24 and minute < 60:
+                base = datetime.fromtimestamp(now)
+                target = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if target.timestamp() <= now:
+                    target += timedelta(days=1)
+                found = target.timestamp()
+    if found is None or found <= now:
+        return fallback
+    return min(found + 60, now + 6 * 3600)  # a minute's margin past the reset
 
 
 def policy(kind: str, attempts: int, max_attempts: int, timeouts: int = 0) -> tuple[str, str]:
@@ -148,6 +195,12 @@ def take_decision(root: Path, epic_id: str, attempt: int) -> dict[str, Any] | No
     return data
 
 
+def triage_detail(root: Path, epic_id: str) -> str:
+    """The failed attempt's recorded output (masked), for reading a reset time."""
+    data = read_json_lenient(_triage_path(root, epic_id))
+    return str(data.get("detail", "")) if isinstance(data, dict) else ""
+
+
 def close_triage(root: Path, epic_id: str) -> None:
     _triage_path(root, epic_id).unlink(missing_ok=True)
     _decision_path(root, epic_id).unlink(missing_ok=True)
@@ -206,6 +259,8 @@ def open_questions(worktrees: list[tuple[str | None, Path]]) -> list[dict[str, A
         for question in load_questions(qdir):
             if question.get("applied") or answered(question) or needs_human(question):
                 continue
+            if not question.get("posted", True):
+                continue  # queued behind this developer's open question: asked when that one is answered
             found.append({
                 "id": question["id"], "epic": epic_id, "question": question["question"],
                 "context": question.get("context", ""), "options": question.get("options", []),

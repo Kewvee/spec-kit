@@ -52,6 +52,7 @@ class Caps:
     custom_names: bool = True
     top_level: bool = False
     max_text: int = 2000
+    files: bool = False  # can upload a file into a thread
 
 
 @dataclass
@@ -60,6 +61,9 @@ class Out:
     text: str
     mention_owner: bool = False
     meta: dict[str, str] = field(default_factory=dict)
+    # A status line: a thread reply that is also shown in the channel (Slack
+    # "also send to channel"). Apps without that ignore it.
+    broadcast: bool = False
 
 
 @dataclass
@@ -100,6 +104,8 @@ class Connector(Protocol):
     def fetch(self, thread: str, cursor: str | None) -> tuple[list[Inbound], str]: ...
     def fetch_top_level(self, cursor: str | None) -> tuple[list[Inbound], str]: ...
     def acknowledge(self, thread: str, ref: str, ok: bool) -> None: ...
+    def react(self, thread: str, ref: str, name: str) -> None: ...
+        # name: white_check_mark, eyes, warning, octagonal_sign, +1 or question
 
 
 def split_text(text: str, limit: int) -> list[str]:
@@ -241,6 +247,67 @@ def read_token(provider: str, chat_config: dict[str, Any]) -> str:
         f"no {provider} bot token: set ${env_name or 'the token_env variable'} or write it to {path} (mode 600)",
         fatal=True,
     )
+
+
+def role_token(role: str, chat_config: dict[str, Any], bao_http: Http | None = None) -> str | None:
+    """A Slack role app's own bot token, or None when that role has none (it then posts
+    through the Conductor's app). Same sources as the main token, per role:
+    ``roles.<role>.openbao_path`` (then the only source), ``roles.<role>.token_env``,
+    or ``~/.config/specify/autopilot/slack-<role>-token``."""
+    section = chat_config.get("slack", {}).get("roles", {}).get(role) or {}
+    if str(section.get("openbao_path") or "").strip():
+        from .openbao import fetch_token
+
+        borrowed = {**chat_config, "slack": {**chat_config.get("slack", {}),
+                                             "openbao_path": section["openbao_path"],
+                                             "openbao_field": section.get("openbao_field") or "token"}}
+        token, _ = fetch_token(borrowed, "slack", bao_http)
+        return token
+    env_name = str(section.get("token_env") or "").strip()
+    if env_name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name) and os.environ.get(env_name, "").strip():
+        return os.environ[env_name].strip()
+    token = (read_private_file(f"slack-{role}-token", what=f"slack {role} bot token", missing_ok=True) or "").strip()
+    return token or None
+
+
+def app_token(chat_config: dict[str, Any], bao_http: Http | None = None) -> str | None:
+    """The Conductor app's app-level token for Socket Mode, or None (then the bridge polls)."""
+    slack = chat_config.get("slack", {})
+    if str(slack.get("app_openbao_path") or "").strip():
+        from .openbao import fetch_token
+
+        borrowed = {**chat_config, "slack": {**slack, "openbao_path": slack["app_openbao_path"],
+                                             "openbao_field": slack.get("app_openbao_field") or "app_token"}}
+        token, _ = fetch_token(borrowed, "slack", bao_http)
+        return token
+    env_name = str(slack.get("app_token_env") or "").strip()
+    if env_name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name) and os.environ.get(env_name, "").strip():
+        return os.environ[env_name].strip()
+    return (read_private_file("slack-app-token", what="slack app-level token", missing_ok=True) or "").strip() or None
+
+
+def role_token_source(role: str, chat_config: dict[str, Any]) -> str:
+    section = chat_config.get("slack", {}).get("roles", {}).get(role) or {}
+    if str(section.get("openbao_path") or "").strip():
+        from .openbao import describe
+
+        return describe({**chat_config, "slack": {"openbao_path": section["openbao_path"],
+                                                  "openbao_field": section.get("openbao_field") or "token"}}, "slack")
+    return f"${section.get('token_env') or '-'} or {(SECRETS_DIR / f'slack-{role}-token').expanduser()}"
+
+
+def make_role_connectors(config: dict[str, Any], http: Http | None = None,
+                         bao_http: Http | None = None) -> dict[str, Connector]:
+    """The Reviewer's and the Developer's own Slack apps, where they have a token."""
+    chat = config["chat"]
+    if chat["provider"] != "slack":
+        return {}
+    found: dict[str, Connector] = {}
+    for role in ("reviewer", "developer"):
+        token = role_token(role, chat, bao_http)
+        if token:
+            found[role] = _build("slack", chat, token, http)
+    return found
 
 
 def secret_file(name: str) -> Path:

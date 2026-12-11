@@ -226,8 +226,15 @@ class DiscordConnector:
         return [], cursor or ""
 
     def acknowledge(self, thread: str, ref: str, ok: bool) -> None:
-        emoji = urllib.parse.quote("✅" if ok else "⚠️")
+        self.react(thread, ref, "white_check_mark" if ok else "warning")
+
+    def react(self, thread: str, ref: str, name: str) -> None:
+        emoji = urllib.parse.quote(UNICODE.get(name, "✅"))
         self._call("PUT", f"/channels/{thread}/messages/{ref}/reactions/{emoji}/@me")
+
+
+UNICODE = {"white_check_mark": "✅", "eyes": "👀", "warning": "⚠️", "octagonal_sign": "🛑", "+1": "👍",
+           "question": "❓"}
 
 
 def _redact(path: str) -> str:

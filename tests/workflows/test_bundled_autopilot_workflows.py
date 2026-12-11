@@ -54,8 +54,13 @@ def test_epic_pipe_structure():
     build = by_id["build"]
     assert build["type"] == "do-while"
     assert [s["id"] for s in build["steps"]] == [
-        "implement", "converge", "consult", "ask", "record", "gate", "review-when-green", "decide",
+        "implement-progress", "implement", "converge-progress", "converge", "consult", "ask", "record", "gate",
+        "review-when-green", "decide",
     ]
+    # Every agent step first posts its one-line status for the team chat (it never fails the pipe).
+    for name in ("specify", "plan", "tasks", "implement", "converge", "review"):
+        hook = by_id[f"{name}-progress"]
+        assert hook["type"] == "shell" and hook["run"].endswith(f" progress --step {name}"), name
     assert build["condition"] == "{{ not steps.decide.output.data.finished }}"
     assert by_id["implement"]["command"] == "speckit.implement"
     assert by_id["converge"]["command"] == "speckit.converge"

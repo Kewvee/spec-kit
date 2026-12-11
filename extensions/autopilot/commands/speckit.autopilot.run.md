@@ -1,5 +1,5 @@
 ---
-description: "Conductor: take the requirements to merged, verified code. Plans epics, asks you to approve the plan, runs parallel gated pipes unattended, then asks you to approve the final merge"
+description: "Conductor: take the requirements to merged, verified code. Plans epics, asks you to approve the plan, runs parallel gated pipes unattended, then asks you to approve the final merge (or, with run.land_approval: verified, merges verified work itself)"
 ---
 
 # Autopilot Run
@@ -43,7 +43,7 @@ Run `AP status`. Then act on `stage`:
 | --- | --- |
 | `no-plan`, `planned-unchecked` | Go to Step 2 |
 | `awaiting-plan-approval` | A checked plan exists that was never approved. Go to Step 4 (or Step 3 with `replan`) |
-| `plan-rejected` | The user rejected this plan (`approvals.plan.note` says why). Go to Step 3 with `replan`: revise `epics.json` / `program.md` and run `AP plan-check --reset`, which starts a new run ID |
+| `plan-rejected` | The user rejected this plan (`approvals.plan.note` says why). Go to Step 3 with `replan`: revise `epics.json` / `program.md` and run `AP plan-check --reset --name <run-name>`, which starts a new run ID |
 | `driving` | A drive is already running. Do **not** start another. Report progress as `__SPECKIT_COMMAND_AUTOPILOT_STATUS__` would, then go to Step 5's waiting loop |
 | `interrupted` | The drive stopped before finishing (machine slept, terminal closed). Tell the user, then resume with Step 5. Finished epics are never repeated |
 | `awaiting-human` | Developers are waiting on product-owner questions. Go to **Answering questions**, then Step 5 |
@@ -79,11 +79,15 @@ Present the plan from `.specify/autopilot/dag.md`, `epics.md` and `program.md`:
 
 If a team chat is connected (`chat.provider` is not `none`; set up with `__SPECKIT_COMMAND_AUTOPILOT_CHAT__`), the plan is also posted in the run's thread there, and the user may approve in either place. An approval given in the chat app shows up as `approvals.plan` in `AP status`; do not record it twice.
 
+**Replies in their own words, in the chat.** The product owner may answer in the run thread as they would in this conversation ("looks good, go ahead", "no, split E2 first"). Each such reply reaches you through `conductor watch` (`owner_messages`, each with an `id`). Read its meaning:
+- A clear approval or rejection of the plan now on the table: `AP approve plan --evidence <id>`, adding `--reject --note "<their reason>"` for a rejection. The engine checks that the message is the owner's own, in this run's thread, written after the plan was posted, and not used before. Never cite anything else.
+- Anything unclear: reply with one short question (`AP chat reply --to <id> "Approve the plan for <run> and start <n> developers?"`) and record nothing until they answer.
+
 Then ask the user to **approve**, **change** something, or **cancel**. This gate is the user's decision:
 
 - Proceed only on an explicit approval given in this conversation, after the current plan was shown. Silence, "looks interesting" or approval of an earlier version is not approval.
 - On approval: record it with `AP approve plan --run <run_id>` (the `run_id` from `AP status`). This records the product owner's verdict and starts the drive detached; `drive` refuses to run without it. Then go to Step 5.
-- On a change request: edit `epics.json` and/or `program.md`, rerun `AP plan-check --reset` (a new run ID), and show the plan again.
+- On a change request: edit `epics.json` and/or `program.md`, rerun `AP plan-check --reset --name <run-name>` (a new run ID: the same name is fine, plan-check adds a short suffix), and show the plan again.
 - On cancel: record it with `AP approve plan --reject --note "<why>"` and stop. Nothing has been created yet besides `.specify/autopilot/`.
 
 ## Step 5: Drive (unattended)
@@ -123,6 +127,7 @@ For each `triage` item:
    | Situation | Decision |
    | --- | --- |
    | A transient failure (agent crash, network, rate limit) | `retry` |
+   | The agent hit its usage limit (`kind: quota`) | Nothing to decide: the drive waits for the reset by itself, without using an attempt, and posts when it resumes |
    | A first timeout (`kind: timeout`) | `retry` once. A second timeout means the epic is too big for `pipe.timeout_minutes`: `escalate`, so it gets split or the limit raised. Every timed-out attempt costs hours and a full set of agent calls |
    | The developer misunderstood something, or got stuck on a question you can settle | First `AP conductor say --epic <EPIC> --text "<guidance>"`. The next attempt reads it in `thread.md`. Then `retry` |
    | The agent was not allowed to write files or run commands (`kind: permissions`) | `escalate`. Retrying cannot help: the product owner must set `run.agent_permission_mode` (see `autopilot-config.yml`), then reset the epic |
@@ -136,8 +141,14 @@ For each `triage` item:
 
 Answer it as `__SPECKIT_COMMAND_AUTOPILOT_LEAD__` describes: from the requirements, the constitution, your handbook and the decisions so far, consistently across all epics.
 
+Questions arrive **one at a time**, like a conversation. `watch` shows only the question each developer is waiting on; the next one is asked in the thread after you answer. Keep `--text` short, at most 280 characters, because it is posted in the thread as your reply. Put the reasoning in `--rationale`, which goes to `decisions.md`. Ask at most one short follow-up, and only when the answer depends on it.
+
 - An answer: `AP conductor answer <QUESTION_ID> --text "<the decision, stated so a developer can apply it>" --rationale "<why>"`. Add `--applies-to epic` when only that epic is affected. It becomes a team decision.
 - A product decision: hand it to the product owner with `AP conductor answer <QUESTION_ID> --owner --why "<why it is theirs>" --text "<your recommendation>" --option "<A: consequence>" --option "<B: consequence>"`. It then comes to you as `questions_for_human`.
+
+### A message from the product owner (`owner_messages`)
+
+With a Slack app per role, the product owner talks to you by @mentioning the Conductor, by writing in the run thread, or by writing in the channel without mentioning anyone. Each such message comes back from `watch` once, with its `id` and `thread`. Answer it in its thread, briefly: `AP chat reply --to <id> "<text>"`. Then act on it: post guidance with `say`, answer a question, or decide. A message for a developer (in its epic's thread, or @Developer) goes to that developer, not to you.
 
 ### A question for the product owner (`questions_for_human`)
 
@@ -165,7 +176,12 @@ Run `AP report`, then present `.specify/autopilot/report.md`:
 
 If nothing merged, say so and stop. Otherwise ask the user to **approve the merge into the base branch** or **hold**. The same approval rules as gate 1 apply.
 
-On approval, run `AP approve land --run <run_id>`: it records the verdict and lands. If the base branch moved during the run, it first merges and verifies the combination in a scratch worktree and only fast-forwards to that verified commit. On hold, run `AP approve land --reject --note "<why>"`. If landing reports the wrong branch checked out or uncommitted changes, explain and ask before switching branches or committing. Report the landed commit and suggest deleting merged epic branches and worktrees (`git worktree remove`, `git branch -d`). Ask before doing it.
+**When `run.land_approval` is `verified`** (see `autopilot-config.yml`), the final merge goes ahead without the product owner once it is verified. This changes gate 2: do the following instead of asking.
+1. Review the whole change against the specs yourself, as an independent reviewer would. Use `git diff <base>...<integration>` and every merged epic's `spec.md` and acceptance scenarios. Check that each requirement is met and nothing outside them changed.
+2. Record your verdict: `AP final-review --verdict pass|fail --summary "<what you checked and found>"`. Record `fail` for any real gap, and tell the product owner what it is.
+3. Run `AP land --verified`. The engine lands only when every epic merged with a passing gate and review, nothing is open, your final review passed for this exact integration head, and nothing in the change is owner-only: a new dependency, a deleted file, or a public interface or schema path (`run.owner_only_paths`). Otherwise it reports `needs_owner` with the reasons. Then ask the product owner as below, naming those reasons.
+
+When it is `owner`, or the verified merge needs the owner: on approval, run `AP approve land --run <run_id>`, or `AP approve land --evidence <id>` for a reply in their own words in the chat. It records the verdict and lands. If the base branch moved during the run, it first merges and verifies the combination in a scratch worktree and only fast-forwards to that verified commit. On hold, run `AP approve land --reject --note "<why>"`. If landing reports the wrong branch checked out or uncommitted changes, explain and ask before switching branches or committing. Report the landed commit and suggest deleting merged epic branches and worktrees (`git worktree remove`, `git branch -d`). Ask before doing it.
 
 ## Rules
 

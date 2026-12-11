@@ -3,7 +3,8 @@
 Web API over HTTPS with the standard library. Scopes (see
 ``slack-app-manifest.yml``): ``chat:write``, ``chat:write.customize`` (post as
 lead / dev-E1 / reviewer), ``groups:history`` for a private channel
-(``channels:history`` for a public one) and ``reactions:write``.
+(``channels:history`` for a public one), ``reactions:write`` and ``files:write``
+(agents' attachments; optional: without it a file is posted as a text line).
 
 * A thread is a top-level header message (title + live status, edited in
   place) with the conversation as its replies.
@@ -31,6 +32,7 @@ AUTH = {"invalid_auth", "not_authed", "token_revoked", "token_expired"}  # the t
 # By display name (see connector.display_name); developers get the hammer and wrench.
 ICONS = {"Conductor": ":compass:", "Reviewer": ":mag:"}
 MAX_TEXT = 3500
+UPLOAD_HOST = "https://files.slack.com/"  # upload URLs Slack hands out; anything else is refused
 # Message subtypes that are still a person (or our bot) speaking: a reply also
 # sent to the channel, a message with a file. Joins, edits and deletions are not.
 SPOKEN = {None, "", "thread_broadcast", "file_share", "bot_message"}
@@ -49,7 +51,8 @@ def mrkdwn(text: str) -> str:
 
 class SlackConnector:
     name = "slack"
-    caps = Caps(hidden_metadata=True, tags=False, edit_status=True, custom_names=True, top_level=True, max_text=MAX_TEXT)
+    caps = Caps(hidden_metadata=True, tags=False, edit_status=True, custom_names=True, top_level=True,
+                max_text=MAX_TEXT, files=True)
 
     def __init__(self, settings: dict[str, Any], token: str, http: Http) -> None:
         self.channel = str(settings.get("channel_id", "")).strip()
@@ -111,7 +114,24 @@ class SlackConnector:
         }
         if thread:
             payload["thread_ts"] = thread
+            if message.broadcast:
+                payload["reply_broadcast"] = True
         return payload
+
+    def whoami(self) -> str:
+        """This app's bot user ID (what an @mention of it carries); also learns the workspace ID."""
+        identity = self._call("auth.test", {})
+        self.team_id = str(identity.get("team_id", ""))
+        return str(identity.get("user_id", ""))
+
+    def open_header(self, title: str, status: str, tags: list[str], first: Out) -> str:
+        """Only the thread's header message, posted by this (the Conductor's) app so it can edit it later."""
+        header = self._call("chat.postMessage", {
+            "channel": self.channel, "text": self._header(title, status), "username": first.author,
+            "icon_emoji": ICONS.get(first.author, ":hammer_and_wrench:"), "unfurl_links": False,
+            "metadata": {"event_type": "speckit_autopilot", "event_payload": {**first.meta, "kind": "thread"}},
+        })
+        return str(header["ts"])
 
     def open_thread(self, title: str, status: str, tags: list[str], first: Out) -> str:
         header = self._call("chat.postMessage", {
@@ -130,6 +150,7 @@ class SlackConnector:
         for chunk in split_text(message.text, MAX_TEXT):
             data = self._call("chat.postMessage", self._message(message, thread, chunk))
             refs.append(str(data.get("ts", "")))
+            # Only the first part mentions the owner or shows in the channel.
             message = Out(author=message.author, text="", mention_owner=False, meta=message.meta)
         return refs
 
@@ -176,9 +197,25 @@ class SlackConnector:
         return [self._inbound(m) for m in fresh if m.get("subtype") in SPOKEN - {"bot_message"}], newest
 
     def acknowledge(self, thread: str, ref: str, ok: bool) -> None:
+        self.react(thread, ref, "white_check_mark" if ok else "warning")
+
+    def react(self, thread: str, ref: str, name: str) -> None:
         try:
-            self._call("reactions.add", {"channel": self.channel, "timestamp": ref,
-                                         "name": "white_check_mark" if ok else "warning"})
+            self._call("reactions.add", {"channel": self.channel, "timestamp": ref, "name": name})
         except ConnectorError as exc:
             if "already_reacted" not in str(exc):
                 raise
+
+    def upload(self, thread: str, data: bytes, filename: str, title: str, message: Out) -> None:
+        """A file into a thread: get an upload URL, send the bytes, complete it (scope files:write)."""
+        target = self._call("files.getUploadURLExternal", {"filename": filename, "length": len(data)}, read=True)
+        url, file_id = str(target.get("upload_url", "")), str(target.get("file_id", ""))
+        if not url.startswith(UPLOAD_HOST) or not file_id:
+            raise ConnectorError("slack files.getUploadURLExternal: unexpected upload URL")
+        status, _, _ = self.http("POST", url, {"Content-Type": "application/octet-stream"}, data)
+        if status >= 400:
+            raise ConnectorError(f"slack file upload: HTTP {status}", retryable=status >= 500)
+        self._call("files.completeUploadExternal", {
+            "files": [{"id": file_id, "title": title}], "channel_id": self.channel, "thread_ts": thread,
+            "initial_comment": mrkdwn(message.text),
+        })

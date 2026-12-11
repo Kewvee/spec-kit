@@ -51,7 +51,8 @@ If `provider` is `none`, offer `connect slack` or `connect discord`.
        owner_id: U0123ABCD
    ```
 4. Run `AP chat check --hello`. On problems, explain the fix and run it again. On success, the channel shows an "Autopilot connected" thread mentioning the user.
-5. Finish with **Switching and history** below.
+5. Optional, so the user can @mention the Reviewer and the Developer: one more app for each, from `.specify/extensions/autopilot/chat/slack-reviewer-manifest.yml` and `slack-developer-manifest.yml`. Install each, invite it to the channel, and store its own Bot User OAuth Token the same way. The token goes in OpenBao at the path named by `chat.slack.roles.<role>.openbao_path`, in `$SLACK_REVIEWER_BOT_TOKEN` / `$SLACK_DEVELOPER_BOT_TOKEN`, or in `~/.config/specify/autopilot/slack-<role>-token` (mode 600). Run `AP chat check` again: its `roles` part names each app's bot. Without these apps, both roles post through the Conductor's app under their names, and only threads (no @mentions) route messages.
+6. Finish with **Switching and history** below.
 
 ## connect discord
 
@@ -125,4 +126,4 @@ Tell the user once, after a successful connect:
 | `stop`, `resume`, `status` | run thread | Stop new epics, undo the stop, show where things stand |
 | anything else | a thread | A note the developers must follow (in the run thread: for the whole team) |
 
-Approvals count only with the exact phrase and the current run ID, from the owner's account. A reaction or an "ok" does not count.
+Approvals count only with the exact phrase and the current run, from the owner's account. The run may be named by its ID (`approve plan r1202-market-data`) or by its name (`approve plan market-data`). A near miss records nothing and gets a "did you mean" reply. A reaction or an "ok" does not count.

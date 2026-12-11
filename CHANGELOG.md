@@ -2,6 +2,104 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.12] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 5 of 5: approvals in the owner's own words, and gate 2 without the owner when verified.
+
+### Added
+
+- **Approvals in your own words.** `approve plan|land --evidence <message id>`: the conductor's session records a verdict it read from a reply such as "looks good, go ahead". The engine accepts it only for a message the owner wrote in the chat, in this run's thread, after the plan or report was posted, and not used for another verdict. It stores the owner's words with the verdict. Without an open conductor session, the bridge answers with the exact phrase to use. The exact phrase still works.
+- **`run.land_approval: verified` (opt-in; the default stays `owner`).** **This changes gate 2:** the final merge goes ahead without the owner when the engine verifies all of these:
+  - every epic merged with a passing gate and review;
+  - the combination is re-tested by `land`;
+  - the conductor's final review passed for that exact integration head (`autopilot.py final-review`);
+  - no question is open;
+  - nothing is owner-only: no new dependency, no deleted file, and no change under `run.owner_only_paths` or the default schema paths (migrations, `*.sql`, OpenAPI / JSON-schema, protobuf).
+
+  Otherwise the owner gets one line with the reasons and approves as before. The approval is recorded as `conductor (verified)` with its evidence. Use `autopilot.py land --verified`. The drive tries it when it finishes and no conductor session is open.
+
+### Changed
+
+- With `verified`, the final report says the conductor merges once its review passes, instead of asking for `approve land`.
+
+## [1.4.5-autopilot.11] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 4 of 5: Slack Socket Mode.
+
+### Added
+
+- **Socket Mode.** With an app-level token (`xapp-…`, scope `connections:write`) from `$SLACK_APP_TOKEN`, `~/.config/specify/autopilot/slack-app-token` or OpenBao (`chat.slack.app_openbao_path`), the owner's messages are pushed to the bridge within a second (`chat.transport: auto`, or `socket` / `poll` to force one). It is an outbound `wss://` connection only, with certificates verified: no public URL, nothing listening. The connection URL must be on `slack.com`. Every envelope is acknowledged before any work, events are deduplicated, and each owner message is handled once whether pushed or polled. After a refresh or a drop the bridge reconnects with back-off and catches up by polling. After 3 failed connects it polls for 10 minutes; with a rejected app token it polls until restarted.
+- A minimal WebSocket client (`autopilot_core/websocket.py`), standard library only: handshake check, masked client frames, fragments, ping/pong, close, and a 1 MiB frame limit.
+- Pushed events count only when the owner wrote them: same user, same workspace, the project channel or a direct message to the Conductor's app, and no bots, edits or deletions.
+- The Conductor's manifest enables Socket Mode with the `message.groups`, `message.im` and `app_mention` events (`app_mentions:read`, `im:history`). `chat check` and `health.json` report the transport.
+
+### Security
+
+- The app-level token is masked like the bot tokens, refused in config, and hidden from every process the autopilot starts, as are the role apps' token variables.
+
+## [1.4.5-autopilot.10] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 3 of 5: one Slack app per role, routed by real @mentions.
+
+### Added
+
+- **Role apps (optional).** The Reviewer and the Developer can each have their own Slack app (`chat/slack-reviewer-manifest.yml`, `chat/slack-developer-manifest.yml`), so you can @mention them. Their tokens come from `chat.slack.roles.<role>`: OpenBao `openbao_path`, `token_env`, or `~/.config/specify/autopilot/slack-<role>-token`. Without them, a role posts through the Conductor's app as before.
+- **Mention-only routing.** With role apps, an owner message counts for a role only through a real @mention, a reply in that role's own thread, or (for the Conductor) a channel message that mentions nobody. A name typed as text is not a mention. A top-level @Developer goes to the running epic, or gets "No epic is running right now". Journal messages record who they are for (`meta.to`).
+- **The Conductor hears the owner.** `conductor watch` returns `owner_messages` for the Conductor, which it answers with `chat reply`. Run-thread notes reach the developers only when they @mention the Developer (with role apps).
+- `chat check` reports each role app's bot; `health.json` lists each app and the transport (no tokens).
+
+### Fixed
+
+- In a named run (`r1210-market-data`), a plain reply in an epic thread was not recognised as that epic's, so it could not answer the epic's only open product question.
+
+## [1.4.5-autopilot.9] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 2 of 5: channel tools for agents, and receipts.
+
+### Added
+
+- **Chat tools for agents.** `autopilot.py chat post`, `reply --to <id>`, `react --to <id> <emoji>`, `upload <file>`, `inbox` and `ping`. They only write to the journal; the bridge posts. Who speaks comes from the drive's environment, so a developer speaks only as itself and only in its epic's thread and the run thread.
+- **The upload guard.** A file must be inside the checkout, not git-ignored (the autopilot's reports excepted), not secret-looking, at most 1 MiB, and text or a png/jpg/gif. Text goes out as a masked copy. Slack uploads use `files.getUploadURLExternal` and refuse any upload URL outside `files.slack.com`; without the `files:write` scope (now in the manifest), the file is named in a text line.
+- **Receipts.** An owner note gets 👀 when it is journaled and ✅ when the developer has read it, at its next step or through `chat inbox`. After 30 minutes unread, the conductor says when it will be read.
+- **ping / pong.** `ping` in the chat is answered by the bridge itself, with its last contact and what is pending. Agents use `chat ping`.
+- A merged epic's report is attached to its thread as a file.
+
+### Security
+
+- Agents still never hold a chat token or a chat ID. At most 30 tool posts per agent per hour.
+
+## [1.4.5-autopilot.8] - 2026-12-10
+
+> **Experimental.** Personal fork release. Team chat v2, step 1 of 5 (`extensions/autopilot/design/team-chat-v2.md`): follow a running epic at a glance.
+
+### Added
+
+- **Status lines.** A running epic posts one line (at most `chat.status_max_chars`, 140) at every step and every gate and review loop. It also posts one when an attempt starts, fails, is retried or pauses. In Slack they are thread replies also sent to the channel (`chat.broadcast_status`). The `autopilot-epic` workflow (1.2.0) gets a `progress --step` hook before each agent step. Existing projects need `specify workflow add autopilot-epic` again.
+- **Silence watchdog and stuck check.** A running epic that goes `chat.progress_silence_minutes` (15) without a line gets one built from facts: the step, tasks ticked, files changed. After `chat.stuck_minutes` (30) with no change, it is reported as stuck and the conductor is told.
+- **The developer's own lines.** `autopilot.py chat post --status "<line>"`, at most one a minute. The developer is asked to post one after each task.
+- **One question at a time.** Questions are posted one per message (at most 280 characters, no lists) and in order, each after the previous one is answered. The conductor's live session sees only the question a developer is waiting on. A question file with a list is split. `autopilot.py chat ask` files one question right away and refuses two at once. The conductor's reply in the thread is cut to 280 characters; the full answer stays in `decisions.md`.
+- **Usage limits.** An attempt stopped by the agent's usage limit (`kind: quota`) doesn't count. The drive waits for the reset the agent named (or `pipe.quota_wait_minutes`) and resumes the failed step. After `pipe.max_quota_waits` waits, the epic goes to the owner.
+- **Short ending.** A merged epic ends with at most 5 lines from its developer and a report at `.specify/autopilot/reports/<run>/<EPIC>.md`.
+
+### Changed
+
+- A question for the product owner is one line that mentions them, with the options and the recommendation under it.
+- Agents' `thread.md` leaves out status lines.
+
+## [1.4.5-autopilot.7] - 2026-12-02
+
+> **Experimental.** Personal fork release. Requested by a project owner who mistyped a random run ID in Slack.
+
+### Added
+
+- **Readable run names.** `plan-check --name market-data` gives the run ID `r<MMDD>-market-data` instead of a random code. The name is kebab-case, at most 30 characters, and the conductor picks it from the epics' common goal (`/speckit.autopilot.epics` and `/speckit.autopilot.run` now pass it). Without a name, the ID still ends in a random code. A name already used by an earlier run, its branches or its chat thread gets a short random suffix, so a run never reuses another run's branches or thread.
+- **Approvals by name.** `approve plan market-data` approves the current run as well as `approve plan r1202-market-data`; both name only that run.
+- **"Did you mean".** A near miss, such as `approve plan r102-5ac8`, records nothing and answers with the current run and the exact phrase to send, instead of only "not the current run".
+
+### Changed
+
+- The plan message in the team chat starts with the run name, then what the team will deliver.
+
 ## [1.4.5-autopilot.6] - 2026-12-02
 
 > **Experimental.** Personal fork release. Fixes found by a review of the 1.4.5-autopilot.5 upgrade in a project.

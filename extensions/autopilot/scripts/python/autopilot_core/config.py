@@ -56,6 +56,10 @@ DEFAULTS: dict[str, Any] = {
         "max_attempts": 3,
         # Questions one developer may raise before the epic counts as under-specified.
         "max_questions": 8,
+        # An attempt stopped by the agent's usage limit waits for the limit to reset
+        # (this long when the agent did not say when) and does not count as an attempt.
+        "quota_wait_minutes": 30,
+        "max_quota_waits": 6,
     },
     "run": {
         "max_parallel": 2,
@@ -77,6 +81,15 @@ DEFAULTS: dict[str, Any] = {
         # Code's safety classifier approve normal work and block risky actions;
         # "" leaves it to the project's own Claude Code settings.
         "agent_permission_mode": "auto",
+        # Gate 2, the final merge into the base branch. "owner": the product owner approves it.
+        # "verified": it merges without the owner when the engine verifies it (every epic merged,
+        # gates and reviews passed, the combination re-tested, the conductor's final review passed,
+        # nothing open, and no owner-only change); otherwise the owner approves as before.
+        "land_approval": "owner",
+        # Paths whose change always needs the owner (public interfaces, schemas), on top of
+        # migrations, *.sql, OpenAPI / JSON-schema files and protobufs. A new dependency and a
+        # deleted file always need the owner too.
+        "owner_only_paths": [],
         "reviewer_model": "",
         "lead_model": "",
         "sync_paths": [
@@ -112,10 +125,35 @@ DEFAULTS: dict[str, Any] = {
     # ~/.config/specify/autopilot/<provider>-token.
     "chat": {
         "provider": "none",
+        # How replies reach the team: "auto" uses Slack Socket Mode (pushed at once, outbound
+        # connection only) when an app-level token is set, else polling; "socket" or "poll" forces one.
+        "transport": "auto",
         "poll_seconds": 20,
         "max_posts_per_minute": 20,
+        # Status lines: one line each, also sent to the channel (Slack), so the owner
+        # follows the team at a glance; detail stays in the thread.
+        "status_max_chars": 140,
+        "broadcast_status": True,
+        # Silence limit: the longest a running epic may go without a status line
+        # before the drive posts one built from facts (step, tasks, changed files).
+        "progress_silence_minutes": 15,
+        # No ticked task and no changed file for this long: report the epic as stuck.
+        "stuck_minutes": 30,
         "slack": {"channel_id": "", "owner_id": "", "token_env": "SLACK_BOT_TOKEN",
-                  "openbao_path": "", "openbao_field": "token"},
+                  "openbao_path": "", "openbao_field": "token",
+                  # Socket Mode: the Conductor's app-level token (xapp-..., scope connections:write).
+                  # It only opens the outbound connection; it cannot read or post.
+                  "app_token_env": "SLACK_APP_TOKEN", "app_openbao_path": "", "app_openbao_field": "app_token",
+                  # One Slack app per role, so each can be @mentioned. The bot token above is
+                  # the Conductor's. A role without a token of its own posts through the
+                  # Conductor's app under its name, as before. Only IDs and references here.
+                  "roles": {
+                      "conductor": {"user_id": ""},
+                      "reviewer": {"user_id": "", "token_env": "SLACK_REVIEWER_BOT_TOKEN",
+                                   "openbao_path": "", "openbao_field": "token"},
+                      "developer": {"user_id": "", "token_env": "SLACK_DEVELOPER_BOT_TOKEN",
+                                    "openbao_path": "", "openbao_field": "token"},
+                  }},
         "discord": {"forum_channel_id": "", "owner_id": "", "token_env": "DISCORD_BOT_TOKEN",
                     "openbao_path": "", "openbao_field": "token"},
         # Optional: read the bot token from OpenBao (KV v2) when a provider's
@@ -125,6 +163,9 @@ DEFAULTS: dict[str, Any] = {
     },
 }
 
+
+# The roles that can have a Slack app of their own (design/team-chat-v2.md §3).
+ROLE_NAMES = ("conductor", "reviewer", "developer")
 
 # Claude Code permission modes an unattended agent can work in. "" = the project's settings.
 PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "")
@@ -255,6 +296,8 @@ def _validate(config: dict[str, Any], path: Path) -> None:
         ("gate", "check_timeout_seconds"),
         ("conductor", "answer_minutes"),
         ("conductor", "decide_minutes"),
+        ("pipe", "quota_wait_minutes"),
+        ("pipe", "max_quota_waits"),
     ):
         value = config[section][key]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -283,17 +326,47 @@ def _validate(config: dict[str, Any], path: Path) -> None:
             raise ConfigError(f"{path}: run.{key} must be a string")
     if not config["run"]["specify_command"].strip():
         raise ConfigError(f"{path}: run.specify_command must not be empty")
+    if config["run"]["land_approval"] not in ("owner", "verified"):
+        raise ConfigError(f"{path}: run.land_approval must be owner or verified")
+    owner_only = config["run"]["owner_only_paths"]
+    if not isinstance(owner_only, list) or not all(isinstance(p, str) and p.strip() for p in owner_only):
+        raise ConfigError(f"{path}: run.owner_only_paths must be a list of path patterns")
     if config["run"]["agent_permission_mode"] not in PERMISSION_MODES:
         raise ConfigError(f"{path}: run.agent_permission_mode must be one of "
                           + ", ".join(repr(m) for m in PERMISSION_MODES))
     chat = config["chat"]
     if not isinstance(chat, dict) or chat.get("provider") not in ("none", "slack", "discord"):
         raise ConfigError(f"{path}: chat.provider must be none, slack or discord")
-    for key in ("poll_seconds", "max_posts_per_minute"):
+    for key in ("poll_seconds", "max_posts_per_minute", "progress_silence_minutes", "stuck_minutes"):
         value = chat.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ConfigError(f"{path}: chat.{key} must be a positive integer")
-    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field")),
+    limit = chat.get("status_max_chars")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 60 <= limit <= 280:
+        raise ConfigError(f"{path}: chat.status_max_chars must be a whole number from 60 to 280")
+    if not isinstance(chat.get("broadcast_status"), bool):
+        raise ConfigError(f"{path}: chat.broadcast_status must be true or false")
+    roles = chat.get("slack", {}).get("roles") if isinstance(chat.get("slack"), dict) else None
+    if not isinstance(roles, dict) or set(roles) - set(ROLE_NAMES):
+        raise ConfigError(f"{path}: chat.slack.roles may only hold {', '.join(ROLE_NAMES)}")
+    for role, section in roles.items():
+        allowed = set(DEFAULTS["chat"]["slack"]["roles"][role])
+        if not isinstance(section, dict) or set(section) - allowed:
+            raise ConfigError(f"{path}: chat.slack.roles.{role} may only set {', '.join(sorted(allowed))}")
+        for k, value in section.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                section[k] = value = str(value)
+            if not isinstance(value, str):
+                raise ConfigError(f"{path}: chat.slack.roles.{role}.{k} must be a string")
+            if _looks_secret(value) or (k in ("user_id", "token_env", "openbao_field") and len(value) > 60):
+                raise ConfigError(f"{path}: chat.slack.roles.{role} looks like it holds a token; tokens never go in "
+                                  "config (use OpenBao, the token_env variable or the token file)")
+        if section.get("user_id") and not re.fullmatch(r"[UWB][A-Z0-9]{6,}", section["user_id"]):
+            raise ConfigError(f"{path}: chat.slack.roles.{role}.user_id should be the bot's member ID (U0123ABCD)")
+    if chat.get("transport") not in ("auto", "socket", "poll"):
+        raise ConfigError(f"{path}: chat.transport must be auto, socket or poll")
+    for provider, keys in (("slack", ("channel_id", "owner_id", "token_env", "openbao_path", "openbao_field",
+                                      "app_token_env", "app_openbao_path", "app_openbao_field")),
                            ("discord", ("forum_channel_id", "owner_id", "token_env", "openbao_path", "openbao_field"))):
         section = chat.get(provider)
         if isinstance(section, dict):
@@ -301,10 +374,11 @@ def _validate(config: dict[str, Any], path: Path) -> None:
                 value = section.get(k)
                 if isinstance(value, int) and not isinstance(value, bool):
                     section[k] = str(value)  # an unquoted Discord ID is still an ID
+        values = {k: v for k, v in section.items() if k != "roles"} if isinstance(section, dict) else {}
         if not isinstance(section, dict) or not all(isinstance(section.get(k, ""), str) for k in keys):
             raise ConfigError(f"{path}: chat.{provider} must map {', '.join(keys)} to strings")
         short = [section.get(k, "") for k in (*keys[:2], "token_env", "openbao_field")]
-        if any(_looks_secret(v) for v in section.values()) or any(len(str(v)) > 60 for v in short):
+        if any(_looks_secret(v) for v in values.values()) or any(len(str(v)) > 60 for v in short):
             raise ConfigError(f"{path}: chat.{provider} looks like it holds a token; tokens never go in config "
                               f"(use OpenBao, the {section.get('token_env') or 'token_env'} variable or the token file)")
     bao = chat.get("openbao")
@@ -327,7 +401,7 @@ def _validate(config: dict[str, Any], path: Path) -> None:
 
 # Token shapes that must never be in a config file: Slack, Discord bot, OpenBao/Vault tokens, UUIDs (secret IDs).
 _SECRET_SHAPES = re.compile(
-    r"^(?:xox[a-z]-|hv[sbr]\.|[sb]\.[A-Za-z0-9]{20,}$)"
+    r"^(?:xox[a-z]-|xapp-|hv[sbr]\.|[sb]\.[A-Za-z0-9]{20,}$)"
     r"|^[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}$"
     r"|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )

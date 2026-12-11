@@ -23,8 +23,10 @@ A ``.specify/autopilot/STOP`` file stops new pipes from starting.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -38,6 +40,7 @@ import secrets as _secrets
 from . import chat
 from . import conductor
 from . import dag as dag_mod
+from . import progress
 from . import team
 from .config import ConfigError, configured_checks, load_config, write_snapshot
 from .gate import LOOP_END, checks_only
@@ -75,6 +78,12 @@ GATES = ("plan", "land")
 UNRECORDED_ATTEMPT_CALLS = 3
 # How often the drive looks for the conductor's decision on a failed attempt.
 TRIAGE_POLL_SECONDS = 10
+
+
+def _waiting_for_quota(state: dict[str, Any], now: float | None = None) -> bool:
+    """An epic is waiting for its agent's usage limit to reset."""
+    now = time.time() if now is None else now
+    return any(e["status"] == "pending" and float(e.get("not_before") or 0) > now for e in state["epics"].values())
 
 
 def _triaging(state: dict[str, Any]) -> bool:
@@ -197,7 +206,74 @@ def _default_worktree_root(root: Path) -> Path:
     return root.parent / f"{root.name}.worktrees" / "autopilot"
 
 
-def plan_check(root: Path, config: dict[str, Any], reset: bool = False) -> tuple[int, dict[str, Any]]:
+RUN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+RUN_NAME_MAX = 30
+
+
+def run_name_problem(name: str) -> str:
+    """Why ``name`` cannot name a run, or "" when it can."""
+    if not RUN_NAME_RE.match(name):
+        return (f"run name {name!r} must be kebab-case: lowercase letters and digits in words joined by "
+                "single hyphens, for example market-data")
+    if len(name) > RUN_NAME_MAX:
+        return f"run name {name!r} is {len(name)} characters; keep it to {RUN_NAME_MAX}"
+    return ""
+
+
+def _run_id_taken(root: Path, config: dict[str, Any], candidate: str, current: str | None) -> bool:
+    """Whether a run with this ID already left a trace: its state, archive, chat threads or branches."""
+    if candidate == current:
+        return True
+    state_dir = ensure_state_dir(root)
+    if (state_dir / "runs" / candidate).exists() or chat.thread_path(root, chat.run_thread(candidate)).exists():
+        return True
+    run_cfg = config["run"]
+    integration = run_cfg["integration_branch"]
+    if "{run}" in integration and git_ok(root, "show-ref", "--verify", "--quiet",
+                                         f"refs/heads/{integration.replace('{run}', candidate)}"):
+        return True
+    prefix = run_cfg["branch_prefix"]
+    if "{run}" in prefix and git(root, "branch", "--list", f"{prefix.replace('{run}', candidate)}*"):
+        return True
+    return False
+
+
+def new_run_id_for(root: Path, config: dict[str, Any], name: str = "", current: str | None = None) -> str:
+    """``r<MMDD>-<name>``, or ``r<MMDD>-<random>`` without a name; a random suffix settles a collision."""
+    stem = f"r{datetime.now(timezone.utc):%m%d}"
+    if name:
+        candidate = f"{stem}-{name}"
+        if not _run_id_taken(root, config, candidate, current):
+            return candidate
+        stem = candidate
+    for _ in range(20):
+        candidate = f"{stem}-{_secrets.token_hex(2)}"
+        if not _run_id_taken(root, config, candidate, current):
+            return candidate
+    return f"{stem}-{_secrets.token_hex(4)}"
+
+
+def match_run(given: str, current: str) -> tuple[bool, str]:
+    """Whether ``given`` names the current run, and if not, a hint when it looks like a typo of it.
+
+    The full run ID counts, and so does its part after the date (``market-data`` for
+    ``r1202-market-data``): that part is unique to the run, so neither can name another one.
+    """
+    text = given.strip().strip("`'\"").lower()
+    if text in (current.lower(), current.split("-", 1)[-1].lower()):
+        return True, ""
+    close = max(difflib.SequenceMatcher(None, text, current.lower()).ratio(),
+                difflib.SequenceMatcher(None, text, current.split("-", 1)[-1].lower()).ratio())
+    return False, current if close >= 0.75 else ""
+
+
+def plan_check(root: Path, config: dict[str, Any], reset: bool = False,
+               name: str = "") -> tuple[int, dict[str, Any]]:
+    name = name.strip()
+    if name:
+        problem = run_name_problem(name)
+        if problem:
+            return 1, {"ok": False, "problems": [problem]}
     state_dir = ensure_state_dir(root)
     plan_path = state_dir / "epics.json"
     if not plan_path.is_file():
@@ -227,7 +303,7 @@ def plan_check(root: Path, config: dict[str, Any], reset: bool = False) -> tuple
     notes = dag_mod.serialise_overlaps(epics)
     feature_dirs = dag_mod.assign_feature_dirs(epics, root / "specs")
     run_cfg = config["run"]
-    new_run_id = f"r{datetime.now(timezone.utc):%m%d}-{_secrets.token_hex(2)}"
+    new_run_id = new_run_id_for(root, config, name, existing.get("run_id") if isinstance(existing, dict) else None)
     base_branch = run_cfg["base_branch"] or git(root, "branch", "--show-current")
     if not base_branch:
         return 1, {"ok": False, "problems": ["HEAD is detached; check out the base branch or set run.base_branch"]}
@@ -698,6 +774,8 @@ def answer(root: Path, question_id: str, text: str) -> tuple[int, dict[str, Any]
 
 
 def _ready(state: dict[str, Any], epic: dict[str, Any]) -> bool:
+    if float(epic.get("not_before") or 0) > time.time():
+        return False  # waiting for the agent's usage limit to reset
     return epic["status"] in ("pending", "running") and all(
         state["epics"][d]["status"] == "merged" for d in epic["depends_on"]
     )
@@ -719,6 +797,29 @@ def approval(root: Path, state: dict[str, Any], gate: str) -> dict[str, Any] | N
     return verdict if isinstance(verdict, dict) else None
 
 
+def _evidence_problem(root: Path, state: dict[str, Any], gate: str, message_id: str,
+                      approvals: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """A free-form approval must cite a message the product owner wrote, in this run's thread,
+    after the gate opened, not used for another verdict. ("" and the cited message when it does.)"""
+    run_key = chat.run_thread(run_id(state))
+    messages = chat.load_thread(root, run_key)
+    index = next((i for i, m in enumerate(messages) if m.get("id") == message_id), None)
+    if index is None:
+        return f"message {message_id} is not in this run's thread", {}
+    message = messages[index]
+    if message.get("author") != "owner" or not message.get("origin"):
+        return "only a message the product owner wrote in the chat counts (not a bot's, a peer's or an agent's)", {}
+    opener = "plan" if gate == "plan" else "report"
+    opened = [i for i, m in enumerate(messages) if m.get("kind") == opener]
+    if not opened or index < opened[-1]:
+        return f"the message was written before the {gate} was put to the owner", {}
+    used = {v.get("evidence", {}).get("id") for v in approvals.values() if isinstance(v, dict)}
+    if message_id in used:
+        return "that message was already used for another verdict", {}
+    return "", {"id": message_id, "text": message["text"][:500], "ref": message["origin"].get("ref", ""),
+                "at": message.get("at", "")}
+
+
 def approved(root: Path, state: dict[str, Any], gate: str) -> bool:
     verdict = approval(root, state, gate)
     return bool(verdict and verdict.get("verdict") == "approved")
@@ -736,6 +837,7 @@ def approve(
     expected_run: str = "",
     cli: Path | None = None,
     act: bool = True,
+    evidence: str = "",
 ) -> tuple[int, dict[str, Any]]:
     """Record the product owner's verdict on a gate; on approval, act on it.
 
@@ -748,8 +850,14 @@ def approve(
         return 1, {"ok": False, "error": f"unknown gate {gate!r} (expected plan or land)"}
     state = load_state(root)
     current = run_id(state)
-    if expected_run and expected_run != current:
-        return 1, {"ok": False, "error": f"run {expected_run} is not the current run ({current})"}
+    if expected_run:
+        matches, guess = match_run(expected_run, current)
+        if not matches:
+            if guess:
+                return 1, {"ok": False, "did_you_mean": guess,
+                           "error": f"run {expected_run} is not the current run. Did you mean {guess}? "
+                                    f"Nothing was recorded; send it again with {guess}."}
+            return 1, {"ok": False, "error": f"run {expected_run} is not the current run ({current})"}
     status = run_status(root)
     allowed = {"plan": {"awaiting-plan-approval"}, "land": {"awaiting-land", "finished-nothing-merged"}}[gate]
     if status["stage"] not in allowed:
@@ -757,8 +865,15 @@ def approve(
     data = read_json_lenient(_approvals_path(root), {}) or {}
     if not isinstance(data, dict) or data.get("run_id") != current:
         data = {"run_id": current}
+    cited: dict[str, Any] = {}
+    if evidence:
+        problem, cited = _evidence_problem(root, state, gate, evidence, data)
+        if problem:
+            return 1, {"ok": False, "error": f"not recorded: {problem}"}
+        by, via = "product owner (in their own words, read by the conductor)", f"{via} (free-form)"
     verdict = "approved" if accept else "rejected"
-    data[gate] = {"verdict": verdict, "by": by, "via": via, "note": note.strip(), "at": now_iso()}
+    data[gate] = {"verdict": verdict, "by": by, "via": via, "note": note.strip(), "at": now_iso(),
+                  **({"evidence": cited} if cited else {})}
     write_json(_approvals_path(root), data)
     log(root, verdict, gate=gate, run=current, via=via)
     result: dict[str, Any] = {"ok": True, "gate": gate, "run_id": current, "verdict": verdict}
@@ -790,9 +905,17 @@ def drive(root: Path, config: dict[str, Any], integration: str = "", pipe_runner
     except LockHeld as exc:
         raise DriverError(f"a drive is already running (pid {exc.owner.get('pid')}, since {exc.owner.get('started_at')})") from exc
     try:
-        return _drive(root, config, integration, pipe_runner)
+        code, summary = _drive(root, config, integration, pipe_runner)
     finally:
         lock.release()
+    if config["run"].get("land_approval") == "verified" and run_status(root)["stage"] == "awaiting-land":
+        # Outside the drive's lock: land refuses while a drive runs.
+        if conductor.is_live(root):
+            summary["land"] = {"landed": False, "reason": "the conductor's session does the final review, "
+                               "then `land --verified`"}
+        else:
+            summary["land"] = verified_land(root, config)[1]
+    return code, summary
 
 
 def drive_detached(root: Path, cli: Path, integration: str) -> tuple[int, dict[str, Any]]:
@@ -895,6 +1018,8 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                         log(root, "escalated", epic=epic_id, reason=epic["reason"])
                         continue
                     resumed = bool(epic.pop("resumed", False))
+                    after_quota = bool(epic.pop("not_before", None))
+                    epic["launched_at"] = time.time()  # the silence watchdog counts from here
                     if epic["status"] == "pending":
                         if not resumed or not epic["attempts"]:
                             epic["attempts"] += 1
@@ -906,16 +1031,16 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                     reserved[epic_id] = cost
                     running[pool.submit(pipe_runner, root, dict(epic, _run=run_id(state)), config, integration)] = epic_id
                     log(root, "start", epic=epic_id, attempt=epic["attempts"], worktree=epic["worktree"],
-                        **({"resumed": True} if resumed else {}))
+                        **({"resumed": True} if resumed else {}), **({"after_quota": True} if after_quota else {}))
                 save_state(root, state)
             if halted and halted != state.get("halted"):
                 state["halted"] = halted
                 log(root, "halt", reason=halted)
                 save_state(root, state)
             if not running:
-                if _triaging(state):
+                if _triaging(state) or (_waiting_for_quota(state) and not halted):
                     save_state(root, state)
-                    time.sleep(TRIAGE_POLL_SECONDS)  # waiting for the conductor's decision
+                    time.sleep(TRIAGE_POLL_SECONDS)  # waiting for the conductor's decision, or a usage limit
                     continue
                 break
             done, _ = wait(list(running), timeout=TRIAGE_POLL_SECONDS if _triaging(state) else 60,
@@ -930,6 +1055,10 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
                     outcome = {"pipe": None, "exit_code": 1, "error": f"pipe runner crashed: {exc}"}
                 _settle(root, state, epic, outcome, config)
                 save_state(root, state)
+            try:
+                progress.watch(root, state, config)  # no running epic goes quiet for long
+            except Exception as exc:  # noqa: BLE001 - status lines must never stop the drive
+                log(root, "watchdog-error", error=str(exc)[:300])
 
     _block_dependents(root, state)
     save_state(root, state)
@@ -939,6 +1068,9 @@ def _drive(root: Path, config: dict[str, Any], integration: str, pipe_runner) ->
 
 
 def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: dict[str, Any], config: dict[str, Any]) -> None:
+    progress.flush(root, epic=epic["id"])  # the developer's last held line goes out before the outcome
+    # Usage-limit waits count in a row: an attempt that ended any other way clears the streak.
+    quota_streak = epic.pop("quota_waits", 0)
     pipe = outcome.get("pipe") or {}
     epic.pop("fresh_build", None)
     epic["run_id"] = outcome.get("run_id") or epic.get("run_id")
@@ -970,7 +1102,13 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
         epic["status"] = "merged" if merged else "escalated"
         epic["reason"] = reason
         epic["finished_at"] = now_iso()
-        log(root, epic["status"], epic=epic["id"], reason=reason)
+        extra: dict[str, Any] = {}
+        if merged:
+            try:
+                extra["summary"] = epic_summary(root, state, epic)
+            except (OSError, ValueError, KeyError) as exc:
+                extra["summary_error"] = str(exc)[:200]
+        log(root, epic["status"], epic=epic["id"], reason=reason, **extra)
         return
     if pipe_status == "awaiting-human":
         # Only this developer waits; the slot frees and the rest of the team continues.
@@ -988,6 +1126,8 @@ def _settle(root: Path, state: dict[str, Any], epic: dict[str, Any], outcome: di
         error = outcome.get("error") or "pipe exited without a gate decision"
         kind = conductor.classify(error, detail)
         reason = (f"step {outcome['step']} failed: {error}" if outcome.get("step") else error)
+        if kind == "quota" and quota_streak:
+            epic["quota_waits"] = quota_streak
     _open_triage(root, epic, kind, reason, detail, outcome.get("step") or "")
 
 
@@ -1027,6 +1167,10 @@ def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], no
             continue
         record = epic.get("triage") or {}
         decision = conductor.take_decision(root, epic["id"], record.get("attempt", epic["attempts"]))
+        if decision is None and record.get("kind") == "quota":
+            # Mechanical: wait for the reset. A decision the conductor already made still wins.
+            changed |= _wait_for_quota(root, epic, record, config, now)
+            continue
         if decision is None:
             waited = now - float(record.get("since", now))
             if conductor.is_live(root, now) and waited < config["conductor"]["decide_minutes"] * 60:
@@ -1050,6 +1194,68 @@ def _decide_triage(root: Path, state: dict[str, Any], config: dict[str, Any], no
         epic.update(status=status, reason=f"{epic.get('reason', '')}; {note}".strip("; "), finished_at=now_iso())
         log(root, status, epic=epic["id"], reason=epic["reason"], by=by, note=note)
     return changed
+
+
+def _wait_for_quota(root: Path, epic: dict[str, Any], record: dict[str, Any], config: dict[str, Any],
+                    now: float) -> bool:
+    """The agent hit its usage limit: wait for the reset, then resume. Not a failed attempt."""
+    waits = int(epic.get("quota_waits", 0))
+    detail = conductor.triage_detail(root, epic["id"])
+    conductor.close_triage(root, epic["id"])
+    epic.pop("triage", None)
+    if waits >= config["pipe"]["max_quota_waits"]:
+        note = (f"the agent hit its usage limit {waits + 1} times in a row; check the plan's limits, "
+                "then reset the epic")
+        epic.update(status="escalated", reason=f"{epic.get('reason', '')}; {note}".strip("; "), finished_at=now_iso())
+        log(root, "escalated", epic=epic["id"], reason=epic["reason"], by="policy", note=note)
+        return True
+    resume = conductor.quota_resume_at(f"{record.get('reason', '')}\n{detail}", now,
+                                       config["pipe"]["quota_wait_minutes"])
+    # The failed step resumes as it was; the attempt it used is given back.
+    epic.update(status="pending", reason="waiting for the agent's usage limit to reset", not_before=resume,
+                quota_waits=waits + 1, attempts=max(0, epic["attempts"] - 1))
+    until = datetime.fromtimestamp(resume, timezone.utc)
+    log(root, "quota-wait", epic=epic["id"], until=until.isoformat(timespec="minutes"),
+        until_hm=until.strftime("%H:%M UTC"), waits=waits + 1)
+    return True
+
+
+def epic_summary(root: Path, state: dict[str, Any], epic: dict[str, Any]) -> list[str]:
+    """The developer's last word on a merged epic: at most 5 short lines, the detail in a report file."""
+    feature = Path(epic["worktree"]) / epic["feature_dir"]
+    done, total = progress.task_counts(feature / "tasks.md")
+    pipe = _pipe_state(epic) or {}
+    history = pipe.get("history") or []
+    loops = int(pipe.get("iteration") or epic.get("iterations") or 0)
+    findings = sum(int((h.get("review") or {}).get("blocking", 0) or 0) for h in history)
+    decisions = team.decisions_for(root, epic["id"])
+    by_owner = sum(1 for d in decisions if d.get("decided_by") in ("product owner", "owner"))
+    report_dir = ensure_state_dir(root) / "reports" / run_id(state)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = report_dir / f"{epic['id']}.md"
+    lines = [f"# {epic['id']} · {epic['title']}", "", f"- Branch: `{epic['branch']}`",
+             f"- Merged: `{str(epic.get('merged_commit') or '')[:12]}`", f"- Tasks: {done} of {total} done",
+             f"- Attempts: {epic['attempts']}, build loops: {loops}", "", "## Gate and review, loop by loop", ""]
+    for entry in history:
+        review = entry.get("review") or {}
+        gate_word = "green" if entry.get("checks_passed") else "red"
+        review_word = (f", review: {review.get('blocking', 0)} blocking of {review.get('findings', 0)} findings"
+                       if review.get("valid") else "")
+        lines.append(f"- Loop {entry.get('iteration', '?')}: gate {gate_word}{review_word}")
+    lines += ["", "## Decisions", ""]
+    lines += [f"- **{d['id']}** ({d.get('decided_by', 'conductor')}): {d.get('question', '')} → {d.get('answer', '')}"
+              for d in decisions] or ["- none"]
+    report_path.write_text(mask_secrets("\n".join(lines)) + "\n", encoding="utf-8")
+    shown = report_path.relative_to(root)
+    review = f"review: {findings} findings fixed" if findings else "review: passed first time"
+    summary = [
+        f"🎉 {epic['id']} merged: {epic['title']}",
+        f"Built: {done} of {total} tasks" if total else "Built: see the report",
+        f"Checks: gate green on loop {max(loops, 1)} · {review}",
+        f"Decisions: {len(decisions)} ({by_owner} by the owner)",
+        f"Detail: `{shown}` · branch `{epic['branch']}`",
+    ]
+    return [progress.line(mask_secrets(text), 160) for text in summary]
 
 
 # ── status, report, land, reset ──────────────────────────────────────────────
@@ -1127,7 +1333,11 @@ def watch(root: Path, timeout: float = 540, poll: float = 15) -> dict[str, Any]:
         undecided = [t for t in status.get("triage", []) if not t.get("decided")]
         owner_ids = {q["id"] for q in status.get("questions_for_human", [])}
         new_owner = owner_ids - conductor.seen_owner_questions(root)
-        needs = bool(undecided or status.get("questions_for_conductor") or new_owner)
+        # The product owner's messages for the conductor (a mention of it, or its run thread).
+        from .tools import mark_read
+
+        said = mark_read(root, "conductor", chat.thread_keys(root))
+        needs = bool(undecided or status.get("questions_for_conductor") or new_owner or said)
         if needs or status["stage"] != "driving" or time.time() >= deadline:
             conductor.mark_owner_questions_seen(root, owner_ids)
             events = conductor.new_events(root)
@@ -1139,9 +1349,12 @@ def watch(root: Path, timeout: float = 540, poll: float = 15) -> dict[str, Any]:
                 "triage": conductor.triage_items(root, state if isinstance(state, dict) else None),
                 "questions_for_conductor": status.get("questions_for_conductor", []),
                 "questions_for_human": status.get("questions_for_human", []),
+                # Answer each in its thread: `chat reply --to <id> "<text>"` (short), and act on it.
+                "owner_messages": said,
                 "counts": status.get("counts", {}),
                 "events": events,  # at most 40; the rest come with the next call
-                "next": "decide each triage item, answer each question, then run `conductor watch` again"
+                "next": "decide each triage item, answer each question, reply to each owner message, "
+                        "then run `conductor watch` again"
                         if needs else ("run `conductor watch` again" if status["stage"] == "driving"
                                        else "the drive is not running: act on the stage (run Step 1)"),
             }
@@ -1295,8 +1508,119 @@ def _verified_candidate(
         git(root, "worktree", "remove", "--force", str(scratch), check=False)
 
 
+# ── gate 2 without the owner: a verified merge (design/team-chat-v2.md §7a) ─────
+
+DEPENDENCY_FILES = ("pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt", "requirements*.in", "Pipfile",
+                    "Pipfile.lock", "poetry.lock", "uv.lock", "package.json", "package-lock.json", "yarn.lock",
+                    "pnpm-lock.yaml", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock",
+                    "composer.json", "composer.lock", "pom.xml", "build.gradle", "build.gradle.kts")
+OWNER_ONLY_DEFAULTS = ("migrations/*", "*/migrations/*", "*.sql", "*openapi*.yaml", "*openapi*.yml",
+                       "*openapi*.json", "*.proto", "*schema*.json")
+FINAL_REVIEW = "final-review.json"
+
+
+def owner_only_changes(root: Path, state: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """What in the run's whole change only the product owner may accept: new dependencies,
+    deleted files, public interfaces and schemas."""
+    import fnmatch
+
+    span = f"{state['base_commit']}...{state['integration_branch']}"
+    patterns = [*OWNER_ONLY_DEFAULTS, *config["run"].get("owner_only_paths", [])]
+    reasons: list[str] = []
+    for line in git(root, "diff", "--name-status", "--no-renames", span).splitlines():
+        status, _, path = line.partition("\t")
+        name = path.rsplit("/", 1)[-1]
+        if status.startswith("D"):
+            reasons.append(f"deletes {path}")
+            continue
+        if any(fnmatch.fnmatch(name, pattern) for pattern in DEPENDENCY_FILES):
+            added = [l for l in git(root, "diff", span, "--", path).splitlines()
+                     if l.startswith("+") and not l.startswith("+++") and l[1:].strip()]
+            if added:
+                reasons.append(f"changes dependencies in {path}")
+            continue
+        if any(fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(name, pattern) for pattern in patterns):
+            reasons.append(f"changes {path} (a public interface or schema)")
+    return reasons
+
+
+def record_final_review(root: Path, verdict: str, summary: str) -> tuple[int, dict[str, Any]]:
+    """The conductor's review of the whole integration diff against the specs (condition 4)."""
+    if verdict not in ("pass", "fail"):
+        return 1, {"ok": False, "error": "the verdict is pass or fail"}
+    if not summary.strip():
+        return 1, {"ok": False, "error": "say what you checked: --summary"}
+    state = load_state(root)
+    data = {"run_id": run_id(state), "verdict": verdict, "summary": mask_secrets(summary.strip())[:2000],
+            "integration_head": git(root, "rev-parse", state["integration_branch"]), "by": "conductor", "at": now_iso()}
+    write_json(ensure_state_dir(root) / FINAL_REVIEW, data)
+    log(root, "final-review", run=data["run_id"], verdict=verdict)
+    return 0, {"ok": True, **data}
+
+
+def verification_problems(root: Path, state: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """Why the final merge is not verified (empty: it is). Checked by the engine, not taken on an agent's word."""
+    problems: list[str] = []
+    for epic in state["epics"].values():
+        if epic["status"] != "merged":
+            problems.append(f"{epic['id']} is {epic['status']}, not merged")
+            continue
+        pipe = _pipe_state(epic) or {}
+        last = (pipe.get("history") or [{}])[-1]
+        if pipe.get("status") != "passed" or not last.get("checks_passed"):
+            problems.append(f"{epic['id']} has no passing gate on record")
+        elif config["gate"].get("require_review", True) and ((last.get("review") or {}).get("blocking", 1) != 0
+                                                              or not (last.get("review") or {}).get("valid")):
+            problems.append(f"{epic['id']} has no passing review on record")
+    if human_questions(root):
+        problems.append("a question waits for the product owner")
+    if conductor.open_questions(checkouts(root)):
+        problems.append("a developer question is unanswered")
+    final = read_json_lenient(ensure_state_dir(root) / FINAL_REVIEW, {}) or {}
+    head = git(root, "rev-parse", state["integration_branch"])
+    if final.get("run_id") != run_id(state) or final.get("verdict") != "pass":
+        problems.append("the conductor's final review of the whole change has not passed")
+    elif final.get("integration_head") != head:
+        problems.append("the integration branch changed after the final review")
+    problems += owner_only_changes(root, state, config)
+    return problems
+
+
+def verified_land(root: Path, config: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Gate 2 without the owner (``run.land_approval: verified``): land only when every condition holds."""
+    if config["run"].get("land_approval") != "verified":
+        return 1, {"landed": False, "reason": "run.land_approval is owner: the product owner approves the final merge"}
+    state = load_state(root)
+    if run_status(root)["stage"] != "awaiting-land":
+        return 1, {"landed": False, "reason": f"the final merge is not open (stage: {run_status(root)['stage']})"}
+    if approval(root, state, "land"):
+        return 1, {"landed": False, "reason": "the product owner already decided on the final merge"}
+    problems = verification_problems(root, state, config)
+    if problems:
+        log(root, "land-needs-owner", run=run_id(state), reasons=problems[:6])
+        return 1, {"landed": False, "verified": False, "needs_owner": problems}
+    evidence = {"final_review": read_json_lenient(ensure_state_dir(root) / FINAL_REVIEW, {}),
+                "epics": [e["id"] for e in state["epics"].values()], "owner_only_changes": []}
+    data = read_json_lenient(_approvals_path(root), {}) or {}
+    if not isinstance(data, dict) or data.get("run_id") != run_id(state):
+        data = {"run_id": run_id(state)}
+    data["land"] = {"verdict": "approved", "by": "conductor (verified)", "via": "verified", "note": "",
+                    "evidence": evidence, "at": now_iso()}
+    write_json(_approvals_path(root), data)
+    log(root, "approved", gate="land", run=run_id(state), via="verified")
+    code, out = land(root, config)
+    if code != 0 or not out.get("landed"):
+        # Never leave a standing approval behind: a later plain `land` would merge unverified work.
+        data = read_json_lenient(_approvals_path(root), {}) or {}
+        if isinstance(data, dict) and (data.get("land") or {}).get("via") == "verified":
+            data.pop("land", None)
+            write_json(_approvals_path(root), data)
+        log(root, "land-needs-owner", run=run_id(state), reasons=[f"verified, but landing failed: {out.get('reason')}"])
+    return code, {**out, "verified": True}
+
+
 ARCHIVED = ("state.json", "epics.json", "epics.md", "program.md", "dag.md", "report.md", "approvals.json",
-            "log.jsonl", "run-config.json")
+            "log.jsonl", "run-config.json", FINAL_REVIEW)
 
 
 def new_run(root: Path) -> tuple[int, dict[str, Any]]:
@@ -1344,6 +1668,8 @@ def reset_epic(root: Path, config: dict[str, Any], epic_id: str) -> tuple[int, d
         conductor.close_triage(root, target)
         epic.pop("triage", None)
         epic.pop("timeouts", None)
+        epic.pop("quota_waits", None)
+        epic.pop("not_before", None)
         epic.update(status="pending", reason="reset by human", attempts=0, finished_at=None, fresh_build=has_pipe)
     reset = targets
     state.pop("halted", None)

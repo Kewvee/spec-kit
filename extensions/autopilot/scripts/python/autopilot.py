@@ -5,15 +5,17 @@ Usage (from the project root, or an epic worktree for the pipe commands):
 
   Conductor (main checkout)
     autopilot.py preflight [--requirements DIR] [--baseline]
-    autopilot.py plan-check [--reset]
-    autopilot.py approve plan|land [--reject] [--note TEXT] [--run RUN_ID] [--no-act]
+    autopilot.py plan-check [--reset] [--name SLUG]
+    autopilot.py approve plan|land [--reject] [--note TEXT] [--run RUN_ID] [--no-act] [--evidence MSG_ID]
                                  the product owner's verdict; approving the plan
                                  starts a detached drive, approving land lands
     autopilot.py drive [--integration KEY] [--detach]   (needs an approved plan)
     autopilot.py status          stage, live drive, epic table, recent events
     autopilot.py stop | unstop   ask the drive to start no new pipes / undo
     autopilot.py report
-    autopilot.py land            (needs an approved final merge)
+    autopilot.py land [--verified]   (needs an approved final merge; --verified: run.land_approval
+                                 verified lands without the owner when every check holds)
+    autopilot.py final-review --verdict pass|fail --summary "..."   the conductor's whole-change review
     autopilot.py new-run         archive a finished run before planning the next
     autopilot.py reset EPIC_ID
     autopilot.py answer QUESTION_ID --text "..."   the product owner answers
@@ -38,6 +40,11 @@ Usage (from the project root, or an epic worktree for the pipe commands):
     autopilot.py check-spec
     autopilot.py gate
     autopilot.py decide
+    autopilot.py progress --step NAME      a step starts: post its status line (never fails)
+    autopilot.py chat ask "One question?" [--context ...] [--option ...] [--recommend ...]
+    autopilot.py chat post --status "One line"   the developer's own status line
+    autopilot.py chat post "text" | reply --to ID "text" | react --to ID ✅ | upload FILE [--title ...]
+    autopilot.py chat inbox | ping          new owner messages for you (marks them read); is the bridge up
     autopilot.py pipe-result
 
   Setup
@@ -61,7 +68,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from autopilot_core import bridge, chat, conductor, driver, gate, team  # noqa: E402
+from autopilot_core import bridge, chat, conductor, driver, gate, progress, team, tools  # noqa: E402
 from autopilot_core.connector import ConnectorError  # noqa: E402
 from autopilot_core.config import ConfigError, load_config  # noqa: E402
 from autopilot_core.spec import FeatureError  # noqa: E402
@@ -81,26 +88,48 @@ def build_parser() -> argparse.ArgumentParser:
     pre.add_argument("--baseline", action="store_true", help="also run the gate checks on HEAD")
     plan = sub.add_parser("plan-check")
     plan.add_argument("--reset", action="store_true")
+    plan.add_argument("--name", default="", help="a short kebab-case name for the run (<= 30 chars), "
+                      "e.g. market-data: the run ID becomes r<MMDD>-<name>")
     drv = sub.add_parser("drive")
     drv.add_argument("--integration", default=os.environ.get("AUTOPILOT_INTEGRATION", ""))
     drv.add_argument("--detach", action="store_true", help="start in the background and return immediately")
-    for name in ("status", "report", "land", "new-run", "stop", "unstop", "check-spec", "gate", "decide",
+    for name in ("status", "report", "new-run", "stop", "unstop", "check-spec", "gate", "decide",
                  "pipe-result", "checks"):
         sub.add_parser(name)
+    landing = sub.add_parser("land")
+    landing.add_argument("--verified", action="store_true",
+                         help="run.land_approval: verified: land without the owner when every check holds")
     appr = sub.add_parser("approve", help="record the product owner's verdict on a gate")
     appr.add_argument("gate", choices=["plan", "land"])
     appr.add_argument("--reject", action="store_true")
     appr.add_argument("--note", default="")
-    appr.add_argument("--run", default="", help="the run ID being approved (must be the current run)")
+    appr.add_argument("--run", default="",
+                      help="the run being approved: its ID or its name (must be the current run)")
     appr.add_argument("--via", default="agent chat")
     appr.add_argument("--no-act", action="store_true", help="only record: do not start the drive / land")
+    appr.add_argument("--evidence", default="",
+                      help="a free-form verdict: the journal ID of the owner's own message it rests on")
+    final = sub.add_parser("final-review", help="the conductor's review of the whole change against the specs")
+    final.add_argument("--verdict", required=True, choices=["pass", "fail"])
+    final.add_argument("--summary", required=True)
     reset = sub.add_parser("reset")
     reset.add_argument("epic_id")
     for name in ("consult", "record"):
         step = sub.add_parser(name)
         step.add_argument("--stage", default="build", choices=["spec", "design", "build"])
-    talk = sub.add_parser("chat", help="team chat: check, bridge, stop, replay, status")
-    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status"])
+    talk = sub.add_parser("chat", help="team chat: check, bridge, stop, replay, status; agents: post, ask")
+    talk.add_argument("action", choices=["check", "bridge", "stop", "replay", "status", "post", "ask", "reply",
+                                         "react", "upload", "inbox", "ping"])
+    talk.add_argument("text", nargs="?", default="",
+                      help="post/reply: the text; ask: the one question; react: the emoji; upload: the file")
+    talk.add_argument("--to", default="", help="reply/react: the journal message ID")
+    talk.add_argument("--epic", default="", help="post/upload (conductor): that epic's thread")
+    talk.add_argument("--title", default="", help="upload: what the file is")
+    talk.add_argument("--status", action="store_true", help="post: a one-line status line (also sent to the channel)")
+    talk.add_argument("--context", default="", help="ask: the background the conductor reads")
+    talk.add_argument("--option", action="append", default=[], help="ask: an option (repeat)")
+    talk.add_argument("--recommend", default="", help="ask: your preferred option and why")
+    talk.add_argument("--not-blocking", action="store_true", help="ask: the question blocks nothing")
     talk.add_argument("--detach", action="store_true", help="bridge: start in the background")
     talk.add_argument("--once", action="store_true", help="bridge: one tick, then exit")
     talk.add_argument("--hello", action="store_true", help="check: also post a hello thread")
@@ -118,6 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
     lead.add_argument("--why", default="", help="answer --owner: why it is a product decision")
     lead.add_argument("--option", action="append", default=[], help="answer --owner: an option (repeat)")
     lead.add_argument("--epic", default="", help="say: post in this epic's thread (default: the run thread)")
+    prog = sub.add_parser("progress", help="a pipe step starts: post its status line (never fails)")
+    prog.add_argument("--step", required=True)
     ans = sub.add_parser("answer", help="record the product owner's answer to a question")
     ans.add_argument("question_id")
     ans.add_argument("--text", required=True)
@@ -125,6 +156,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _chat(root: Path, config: dict, args: argparse.Namespace) -> tuple[int, dict]:
+    if args.action == "ask":
+        out = team.ask(root, config, args.text, args.context, args.option, args.recommend,
+                       blocking=not args.not_blocking)
+        return (0 if out["ok"] else 1), out
+    if args.action in ("post", "reply", "react", "upload", "inbox", "ping"):
+        try:
+            if args.action == "post":
+                if args.status:
+                    return 0, progress.post_from_pipe(root, config, args.text)
+                return 0, tools.post(root, config, args.text, epic=args.epic)
+            if args.action == "reply":
+                return 0, tools.reply(root, config, args.to, args.text)
+            if args.action == "react":
+                return 0, tools.react(root, config, args.to, args.text)
+            if args.action == "upload":
+                return 0, tools.upload(root, config, args.text, epic=args.epic, title=args.title)
+            if args.action == "inbox":
+                return 0, tools.inbox(root, config)
+            return 0, tools.ping(root, config)
+        except tools.ToolError as exc:
+            return 1, {"ok": False, "error": str(exc)}
     if args.action == "check":
         return bridge.check(root, config, hello=args.hello)
     if args.action == "bridge":
@@ -193,11 +245,13 @@ def main(argv: list[str] | None = None) -> int:
         root = repo_root(Path.cwd())
         config = load_config(root)
         # Only the bridge reads a chat token (in this process); no agent, check or test run gets it.
-        hide_env(*(str(config["chat"][p].get("token_env") or "") for p in ("slack", "discord")))
+        hide_env(*(str(config["chat"][p].get("token_env") or "") for p in ("slack", "discord")),
+                 str(config["chat"]["slack"].get("app_token_env") or ""),
+                 *(str((r or {}).get("token_env") or "") for r in config["chat"]["slack"].get("roles", {}).values()))
         if args.command == "preflight":
             return _emit(*driver.preflight(root, config, args.requirements, args.baseline))
         if args.command == "plan-check":
-            code, out = driver.plan_check(root, config, reset=args.reset)
+            code, out = driver.plan_check(root, config, reset=args.reset, name=args.name)
             if code == 0:
                 out["chat"] = bridge.ensure_running(root, config)  # gate 1 can be answered in chat
             return _emit(code, out)
@@ -219,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "approve":
             code, out = driver.approve(
                 root, config, args.gate, accept=not args.reject, via=args.via, note=args.note,
-                expected_run=args.run, cli=Path(__file__).resolve(), act=not args.no_act,
+                expected_run=args.run, cli=Path(__file__).resolve(), act=not args.no_act, evidence=args.evidence,
             )
             if code == 0 and not args.no_act:
                 out["chat"] = bridge.ensure_running(root, config)
@@ -233,9 +287,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             return _emit(*driver.report(root, config))
         if args.command == "land":
-            return _emit(*driver.land(root, config))
+            return _emit(*(driver.verified_land(root, config) if args.verified else driver.land(root, config)))
+        if args.command == "final-review":
+            return _emit(*driver.record_final_review(root, args.verdict, args.summary))
         if args.command == "reset":
             return _emit(*driver.reset_epic(root, config, args.epic_id))
+        if args.command == "progress":
+            return _emit(0, progress.step(root, config, args.step))
         if args.command == "consult":
             return _emit(0, team.collect(root, config, args.stage))
         if args.command == "record":
