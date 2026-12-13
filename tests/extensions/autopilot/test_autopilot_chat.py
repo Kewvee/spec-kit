@@ -542,3 +542,129 @@ def test_chat_check_names_the_token_source_when_the_fetch_fails(make_project, mo
         ConnectorError("openbao login: HTTP 400", fatal=True)))
     code, out = bridge_mod.check(root, config)
     assert code == 1 and out["token_source"] == "openbao http://127.0.0.1:8200 kv secret/spec-kit/autopilot/slack#token"
+
+
+# ── commands in any format (the owner's copied or quoted replies) ────────────
+
+RUN = "r1211-tv-consumer-check"
+FORMATTED_GATES = [
+    f"approve land {RUN}",
+    f"`approve land {RUN}`",
+    f"> approve land {RUN}",
+    f"&gt; approve land {RUN}",
+    f"&gt; `approve land {RUN}`",
+    f"*approve land {RUN}*",
+    f"**approve land {RUN}**",
+    f"_approve land {RUN}_",
+    f"~approve land {RUN}~",
+    f"approve land `{RUN}`",
+    f"approve land {RUN}.",
+    f"approve land `{RUN}`.",
+    f"`approve land {RUN}`.",
+    f"*approve* land *{RUN}*",
+    f"Approve Land {RUN}!",
+    f"```\napprove land {RUN}\n```",
+]
+
+
+def _decisions(monkeypatch):
+    calls = []
+
+    def fake_approve(root, config, gate, accept, by, via, note, expected_run, cli):
+        calls.append({"gate": gate, "accept": accept, "run": expected_run, "note": note})
+        return 1, {"ok": False, "error": "recorded by the test"}
+
+    monkeypatch.setattr(driver, "approve", fake_approve)
+    return calls
+
+
+@pytest.mark.parametrize("mention", ["", "<@UBOT> ", "@Conductor "])
+@pytest.mark.parametrize("text", FORMATTED_GATES)
+def test_a_gate_command_reads_the_same_in_any_format(make_project, monkeypatch, text, mention):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    calls = _decisions(monkeypatch)
+    # A mention goes after a quote marker, where the owner's chat app puts it.
+    for typed in {mention + text, text.replace("approve", mention + "approve", 1)}:
+        kind, action = bridge.classify(f"run-{RUN}", typed)
+        assert kind == "command" and action is not None, typed
+        action()
+        assert calls[-1] == {"gate": "land", "accept": True, "run": RUN, "note": ""}, typed
+
+
+@pytest.mark.parametrize("text, why", [
+    (f"reject plan `{RUN}` too many epics", "too many epics"),
+    (f"*reject plan {RUN} too many epics*", "too many epics"),
+    (f"&gt; reject plan {RUN}: split E2 first.", "split E2 first."),
+])
+def test_a_rejection_keeps_its_reason(make_project, monkeypatch, text, why):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    calls = _decisions(monkeypatch)
+    kind, action = bridge.classify(f"run-{RUN}", text)
+    assert kind == "command"
+    action()
+    assert calls[-1] == {"gate": "plan", "accept": False, "run": RUN, "note": why}
+
+
+@pytest.mark.parametrize("text", ["approve land", "`approve land`", "> approve plan", "*reject land*."])
+def test_a_gate_command_without_a_run_says_what_is_missing(make_project, monkeypatch, text):
+    root = make_project([_epic("E1", "alpha")])
+    run = _cli(root, "plan-check")[1]["run_id"]
+    bridge, _ = _bridge(root)
+    calls = _decisions(monkeypatch)
+    kind, action = bridge.classify(f"run-{run}", text)
+    assert kind == "note" and action is not None  # still the owner's words for a live conductor
+    reply, ok = action()
+    assert not ok and "name the run" in reply and run in reply and calls == []
+
+
+@pytest.mark.parametrize("text", ["ping", "`ping`", "*ping*", "> ping", "&gt; ping", "<@UBOT> ping", "ping!", "Ping."])
+def test_simple_commands_read_the_same_in_any_format(make_project, text):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    kind, action = bridge.classify("run-x", text)
+    assert kind == "command" and action()[0].startswith("pong")
+
+
+@pytest.mark.parametrize("text", ["stop", "`stop`", "> *stop*", "&gt; stop.", "<@UBOT> `stop`"])
+def test_stop_reads_the_same_in_any_format(make_project, text):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    kind, action = bridge.classify("run-x", text)
+    assert kind == "command"
+    action()
+    assert driver.stop_file(root).exists()
+
+
+@pytest.mark.parametrize("text", ["answer 001-Q1: CSV only", "`answer 001-Q1`: CSV only", "> answer `001-Q1` CSV only",
+                                  "*answer* 001-Q1:CSV only", "&gt; <@UBOT> answer 001-Q1: CSV only"])
+def test_an_answer_reads_the_same_in_any_format(make_project, monkeypatch, text):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    got = []
+    monkeypatch.setattr(bridge, "answer", lambda qid, words: (got.append((qid, words)), ("ok", True))[1])
+    kind, action = bridge.classify("run-x", text)
+    assert kind == "answer"
+    action()
+    assert got == [("001-Q1", "CSV only")]
+
+
+def test_words_that_only_mention_a_gate_stay_a_note(make_project):
+    root = make_project([_epic("E1", "alpha")])
+    bridge, _ = _bridge(root)
+    for text in ("approved, go ahead", "I approve the plan", "> looks good", "*stop* touching the CSV export"):
+        assert bridge.classify("run-x", text) == ("note", None), text
+
+
+def test_the_copied_prompt_approves_the_plan_end_to_end(make_project, monkeypatch):
+    root = make_project([_epic("E1", "alpha")])
+    run = _cli(root, "plan-check")[1]["run_id"]
+    bridge, app = _bridge(root)
+    bridge.tick()
+    ref, _ = app.run_thread(run)
+    monkeypatch.setattr(driver, "drive_detached", lambda r, cli, integ: (0, {"started": True}))
+    app.say(ref, f"&gt; <@UBOT> `approve plan {run}`.")  # quoted and copied from the bot's prompt
+    bridge.tick()
+    assert driver.run_status(root)["approvals"]["plan"]["via"] == "slack"
+    assert "the team starts now" in app.threads[ref]["messages"][-1].text
