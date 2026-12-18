@@ -2,6 +2,21 @@
 
 <!-- insert new changelog below this comment -->
 
+## [1.4.5-autopilot.13] - 2026-12-13
+
+> **Experimental.** Personal fork release. A fix found in a pricefeed run.
+
+### Fixed
+
+- **A gate approval with chat formatting was taken for a note.** The bridge matched `approve|reject plan|land <run>` against the raw Slack text, so these got the generic "Noted…" reply instead of an approval:
+  - the reply copied from the bot's own prompt, with its backticks;
+  - a quoted reply (`>`, which Slack sends as `&gt;`);
+  - bold, italics or strikethrough around the command;
+  - backticks or a final full stop around the run ID, which became part of the run ID.
+
+  Commands are now read after removing the formatting: Slack's `&gt; &lt; &amp;` escapes, quote markers, a leading @mention, a code block or markup wrapped around the whole message, and markup and punctuation around the command words and the run ID. The reason after `reject … <run>` and the text of an `answer` keep the owner's words. `answer`, `ping`, `stop`, `resume` and `status` read the same way.
+- **A gate command with no run ID** (`approve land`) now gets a reply saying the run is missing, with the current run ID, instead of "Noted". It is still kept as the owner's note, so an open conductor session can read it. A wrong run ID already got a "did you mean" reply.
+
 ## [1.4.5-autopilot.12] - 2026-12-10
 
 > **Experimental.** Personal fork release. Team chat v2, step 5 of 5: approvals in the owner's own words, and gate 2 without the owner when verified.

@@ -61,13 +61,65 @@ RUN_LINES = {
 FINAL_STAGES = ("landed", "plan-rejected", "land-rejected", "finished-nothing-merged", "no-plan")
 MENTION_RE = re.compile(r"^(?:\s*<@!?[A-Za-z0-9]+(?:\|[^>]*)?>\s*)+")
 MENTION_ID_RE = re.compile(r"<@!?([A-Za-z0-9]+)(?:\|[^>]*)?>")
-GATE_RE = re.compile(r"^(approve|reject)\s+(plan|land)\s+(\S+)\s*(.*)$", re.IGNORECASE | re.DOTALL)
-ANSWER_RE = re.compile(r"^answer\s+(\S+?)[\s:]+(.+)$", re.IGNORECASE | re.DOTALL)
+GATE_VERBS = ("approve", "reject")
+GATES = ("plan", "land")
+ANSWER_REST_RE = re.compile(r"^[`*_~]*([^\s:`*_~]+)[`*_~]*[\s:]+(.+)$", re.DOTALL)
+# Chat formatting an owner may add or copy along with a command: quote markers,
+# a leading @mention, and markup wrapped around the whole message or one word.
+QUOTE_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]?)+")
+LEADING_MENTION_RE = re.compile(r"^(?:(?:<@!?[A-Za-z0-9]+(?:\|[^>]*)?>|@[A-Za-z][\w.-]*)[\s,:]*)+")
+WRAPPED_RE = re.compile(r"^([`*_~]+)(.+?)\1[.!]*$", re.DOTALL)
+FENCE_RE = re.compile(r"^```[A-Za-z]*\s*(.*?)\s*```$", re.DOTALL)
+MARKUP = "`*_~"
+EDGE_PUNCT = ".,;:!?\"'()[]"
 ACTIVE_SECONDS = 24 * 3600
 
 
 class BridgeError(RuntimeError):
     pass
+
+
+def unformat(text: str) -> str:
+    """The owner's words without the chat's formatting, so a command reads the same however it was typed.
+
+    Slack escapes ``<``, ``>`` and ``&``; a reply copied from the bot's own prompt
+    keeps its backticks; a quoted reply starts with ``>``; a message may start
+    with a mention. None of that changes what the owner meant.
+    """
+    out = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    previous = None
+    while out != previous:
+        previous = out
+        out = QUOTE_RE.sub("", out).strip()
+        out = LEADING_MENTION_RE.sub("", out).strip()
+        fence = FENCE_RE.match(out)
+        if fence:
+            out = fence.group(1).strip()
+        wrapped = WRAPPED_RE.match(out)
+        if wrapped:
+            out = wrapped.group(2).strip()
+    return out
+
+
+def _bare(word: str) -> str:
+    """One word without markup or punctuation around it: `r1211-x`. -> r1211-x."""
+    return word.strip(MARKUP + EDGE_PUNCT)
+
+
+def head_words(text: str, count: int) -> tuple[list[str], str]:
+    """Up to ``count`` leading words, each bare, and the rest of the text as typed."""
+    words: list[str] = []
+    rest = text
+    while len(words) < count:
+        match = re.match(r"\s*(\S+)(.*)$", rest, re.DOTALL)
+        if not match:
+            rest = ""
+            break
+        rest = match.group(2)
+        word = _bare(match.group(1))
+        if word:  # a token that was only markup (a lone "*") is not a word
+            words.append(word)
+    return words, rest.strip()
 
 
 def state_path(root: Path, provider: str) -> Path:
@@ -375,10 +427,21 @@ class Bridge:
 
     def classify(self, key: str, text: str):
         """What an owner message means: (journal kind, action returning (reply, ok)) or a note."""
-        lowered = text.lower().strip().rstrip(".!")
-        gate = GATE_RE.match(text)
-        if gate:
-            verb, which, run, why = gate.groups()
+        plain = unformat(text)
+        words, rest = head_words(plain, 3)
+        lowered = words[0].lower() if len(words) == 1 and not rest else ""
+        verb = words[0].lower() if words else ""
+        which = words[1].lower() if len(words) > 1 else ""
+        if verb in GATE_VERBS and which in GATES and len(words) < 3:
+            # It reads as a gate decision but names no run: say so instead of "Noted".
+            def no_run() -> tuple[str, bool]:
+                run = driver.run_status(self.root).get("run_id") or "<run>"
+                example = f"`{verb} {which} {run}`" + (" followed by the reason" if verb == "reject" else "")
+                return f"Nothing was recorded: name the run, as in {example}.", False
+
+            return "note", no_run
+        if verb in GATE_VERBS and which in GATES:
+            run, why = words[2], rest.strip(MARKUP + " \n")
 
             def decide() -> tuple[str, bool]:
                 code, out = driver.approve(
@@ -386,12 +449,14 @@ class Bridge:
                     by=f"product owner ({self.provider} {self.owner_id})", via=self.provider, note=why,
                     expected_run=run, cli=CLI,
                 )
-                return public_text(self.root, _approval_reply(which.lower(), verb.lower(), code, out), 400), code == 0
+                return public_text(self.root, _approval_reply(which, verb, code, out), 400), code == 0
 
             return "command", decide
-        answer = ANSWER_RE.match(text)
-        if answer:
-            return "answer", lambda: self.answer(answer.group(1), answer.group(2))
+        if verb == "answer":
+            _, after = head_words(plain, 1)
+            answer = ANSWER_REST_RE.match(after)
+            if answer:
+                return "answer", lambda: self.answer(answer.group(1), answer.group(2).strip())
         if lowered == "ping":
             return "command", lambda: (self.pong(), True)
         if lowered == "stop":
